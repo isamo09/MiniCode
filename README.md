@@ -1,7 +1,7 @@
-# MiniCode — минимальный аналог Claude Code
+# HomAI — минимальный аналог Claude Code
 
 ```
-minicode/
+HomAI/
 ├── server/
 │   ├── server.py          # сервер: модель, ключи, лимиты, промпты, разбор tool-вызовов
 │   ├── config.json        # модель, хост/порт, контекст
@@ -113,7 +113,7 @@ python client.py --dir ~/мой_проект
 
 `openai_model` — это имя из `ollama list`, например `gemma4:e4b`. Код этого режима — класс `OpenAIBackend` в `server.py`.
 
-Это адрес между сервером MiniCode и движком модели. Клиент к нему не подключается: он общается только с сервером MiniCode (`/v1/chat`, `/v1/info`) по порту 3395, и этот API не совместим с OpenAI.
+Это адрес между сервером HomAI и движком модели. Клиент к нему не подключается: он общается только с сервером HomAI (`/v1/chat`, `/v1/info`) по порту 3395, и этот API не совместим с OpenAI.
 
 `model_id` для transformers проверьте на Hugging Face: точное имя чекпойнта Gemma 4 E4B я не знаю, `google/gemma-4-E4B-it` — предположение.
 
