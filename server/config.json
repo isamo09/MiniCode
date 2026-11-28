@@ -1,0 +1,18 @@
+{
+  "host": "0.0.0.0",
+  "port": 3395,
+
+  "_backend": "transformers = модель грузится в этот процесс; openai = пересылать запросы во внешний сервер (Ollama и т.п.)",
+  "backend": "openai",
+  "model_id": "google/gemma-4-E4B-it",
+  "dtype": "bfloat16",
+  "device_map": "auto",
+
+  "_openai": "три поля ниже используются ТОЛЬКО при backend=openai",
+  "openai_base_url": "http://localhost:11434/v1",
+  "openai_model": "gemma4:e4b",
+  "openai_api_key": "",
+
+  "max_context_tokens": 8192,
+  "default_max_new_tokens": 1024
+}

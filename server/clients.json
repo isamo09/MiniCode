@@ -1,0 +1,63 @@
+{
+  "clients": [
+    {
+      "name": "alice",
+      "api_key": "sk-local-alice-CHANGE-ME-1234567890",
+      "enabled": true,
+      "limits": {
+        "requests_per_minute": 30,
+        "tokens_per_day": 1000000,
+        "max_new_tokens": 2048,
+        "max_concurrent": 2
+      },
+      "settings": {
+        "allowed_tools": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "multi_edit",
+          "list_dir",
+          "glob",
+          "search",
+          "delete_path",
+          "move_path",
+          "make_dir",
+          "run_command",
+          "command_output",
+          "kill_command",
+          "web_fetch",
+          "web_search",
+          "todo_write",
+          "ask_user",
+          "spawn_agent"
+        ],
+        "allow_subagents": true,
+        "max_steps": 25,
+        "subagent_max_steps": 12,
+        "temperature": 0.3
+      }
+    },
+    {
+      "name": "bob-readonly",
+      "api_key": "sk-local-bob-CHANGE-ME-0987654321",
+      "enabled": true,
+      "limits": {
+        "requests_per_minute": 10,
+        "tokens_per_day": 200000,
+        "max_new_tokens": 1024,
+        "max_concurrent": 1
+      },
+      "settings": {
+        "allowed_tools": [
+          "read_file",
+          "list_dir",
+          "glob",
+          "search"
+        ],
+        "allow_subagents": false,
+        "max_steps": 10,
+        "temperature": 0.2
+      }
+    }
+  ]
+}
