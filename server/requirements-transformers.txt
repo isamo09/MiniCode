@@ -1,0 +1,4 @@
+# только для "backend": "transformers" (модель грузится прямо в процесс сервера)
+torch
+transformers
+accelerate

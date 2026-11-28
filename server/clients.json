@@ -7,13 +7,14 @@
       "limits": {
         "requests_per_minute": 30,
         "tokens_per_day": 1000000,
-        "max_new_tokens": 2048,
+        "max_new_tokens": 4096,
         "max_concurrent": 2
       },
       "settings": {
         "allowed_tools": [
           "read_file",
           "write_file",
+          "append_file",
           "edit_file",
           "multi_edit",
           "list_dir",
@@ -34,7 +35,8 @@
         "allow_subagents": true,
         "max_steps": 25,
         "subagent_max_steps": 12,
-        "temperature": 0.3
+        "temperature": 0.3,
+        "memory": true
       }
     },
     {
@@ -56,7 +58,8 @@
         ],
         "allow_subagents": false,
         "max_steps": 10,
-        "temperature": 0.2
+        "temperature": 0.2,
+        "memory": false
       }
     }
   ]

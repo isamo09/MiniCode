@@ -1,7 +1,3 @@
-fastapi
-uvicorn
-pydantic
 requests
-torch
-transformers
-accelerate
+rich
+prompt_toolkit

@@ -2,17 +2,27 @@
   "host": "0.0.0.0",
   "port": 3395,
 
-  "_backend": "transformers = модель грузится в этот процесс; openai = пересылать запросы во внешний сервер (Ollama и т.п.)",
-  "backend": "openai",
-  "model_id": "google/gemma-4-E4B-it",
-  "dtype": "bfloat16",
-  "device_map": "auto",
+  "_backend": "ollama = родной API Ollama (рекомендуется: задаёт num_ctx); openai = любой /v1/chat/completions (llama.cpp, vLLM; для Ollama контекст так не задать); transformers = модель грузится в этот процесс",
+  "backend": "ollama",
 
-  "_openai": "три поля ниже используются ТОЛЬКО при backend=openai",
+  "_ollama": "поля для backend=ollama",
+  "ollama_url": "http://localhost:11434",
+  "ollama_model": "gemma4:e4b",
+  "think": false,
+  "ollama_keep_alive": "30m",
+
+  "_openai": "поля для backend=openai",
   "openai_base_url": "http://localhost:11434/v1",
   "openai_model": "gemma4:e4b",
   "openai_api_key": "",
 
+  "_transformers": "поля для backend=transformers",
+  "model_id": "google/gemma-4-E4B-it",
+  "dtype": "bfloat16",
+  "device_map": "auto",
+
+  "_context": "max_context_tokens = реальный размер окна (для ollama передаётся как num_ctx). Если хватает видеопамяти - 12288 или 16384",
   "max_context_tokens": 8192,
-  "default_max_new_tokens": 1024
+  "default_max_new_tokens": 3072,
+  "compact_tools": true
 }
