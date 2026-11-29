@@ -17,6 +17,7 @@ import contextlib
 import difflib
 import fnmatch
 import html
+import io
 import json
 import os
 import platform
@@ -61,6 +62,20 @@ except ImportError:  # без prompt_toolkit остаётся простой р�
 console = Console(force_terminal=True if sys.stdout.isatty() else None)
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".mypy_cache"}
 MAX_OUT = 8000
+# Лимиты на вывод инструментов (символы). Подстраиваются под окно модели (set_limits): при 250k токенов
+# можно отдавать модели файлы и вывод команд целиком, а не обрезки по 8000 символов.
+LIM = {"out": MAX_OUT, "read": 20000, "search": 12000, "fetch": 20000}
+IMAGE_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+             ".webp": "image/webp", ".bmp": "image/bmp"}
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def set_limits(ctx):
+    ctx = int(ctx or 0)
+    LIM["out"] = max(MAX_OUT, min(40000, int(ctx * 0.10)))
+    LIM["read"] = max(20000, min(80000, int(ctx * 0.20)))
+    LIM["search"] = max(12000, LIM["out"])
+    LIM["fetch"] = max(20000, min(40000, int(ctx * 0.10)))
 PROJECT_DIR = ".MiniCode"  # скрытая папка проекта: настройки, контекст, разрешения, память
 MAX_BAD = 5  # столько неверных ответов модели подряд - и ход завершается (контекст сохраняется)
 
@@ -88,6 +103,14 @@ def fmt_dt(dt):
     return dt.strftime("%d.%m.%Y %H:%M:%S")
 
 
+def ktok(n):
+    """12345 -> 12.3k, 250000 -> 250k (для заполненности контекста)."""
+    n = int(n or 0)
+    if n < 1000:
+        return str(n)
+    return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+
+
 def fmt_dur(sec):
     sec = int(sec)
     return f"{sec // 60} мин {sec % 60} с" if sec >= 60 else f"{sec} с"
@@ -112,6 +135,7 @@ COMMANDS = [
     ("/edit", "<N>", "вернуть сообщение из очереди в строку ввода"),
     ("/drop", "<N>", "удалить сообщение из очереди"),
     ("/clearq", "", "очистить очередь"),
+    ("/image", "<файл> [вопрос]", "показать модели картинку (если модель видит фото)"),
     ("/memory", "[project] [add|edit|del]", "долгая память: просмотр и правка заметок"),
     ("/project", "[init]", "состояние проекта (папка .MiniCode)"),
     ("/permissions", "[del N | clear]", "запомненные разрешения проекта"),
@@ -122,7 +146,7 @@ COMMANDS = [
     ("/exit", "", "выйти"),
 ]
 CMD_NAMES = [c[0] for c in COMMANDS]
-ARG_CMDS = {"/cd", "/plan", "/edit", "/drop"}  # без аргумента бессмысленны: Enter добавит пробел
+ARG_CMDS = {"/cd", "/plan", "/edit", "/drop", "/image"}  # без аргумента бессмысленны: Enter добавит пробел
 ALIASES = {"/quit": "/exit", "/h": "/help", "/?": "/help", "/usage": "/stats",
            "/info": "/stats", "/new": "/clear", "/reset": "/clear", "/continue": "/resume",
            "/c": "/resume", "/send": "/now", "/rm": "/drop", "/cancel": "/stop", "/mem": "/memory",
@@ -138,6 +162,36 @@ def resolve_cmd(tok):
         return t
     m = [n for n in CMD_NAMES if n.startswith(t)]
     return m[0] if len(m) == 1 else None
+
+
+def image_to_b64(data, name="image"):
+    """Байты картинки -> (base64, 'ШxВ', размер). Если есть Pillow, большие картинки уменьшаются (модель всё равно
+    ужимает их сама, а по сети и в контексте лишние мегабайты не нужны), а gif/bmp переводятся в PNG/JPEG."""
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ToolError(f"Image is too large ({len(data) // 1024 // 1024} MB, max {MAX_IMAGE_BYTES // 1024 // 1024} MB).")
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    if Image is None:
+        if not (data[:8] == b"\x89PNG\r\n\x1a\n" or data[:3] == b"\xff\xd8\xff"):
+            raise ToolError("Only PNG and JPEG images are supported without Pillow (pip install pillow).")
+        return base64.b64encode(data).decode(), "?", len(data)
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.load()
+    except Exception as e:
+        raise ToolError(f"Cannot read '{name}' as an image: {e}")
+    size = im.size
+    if im.format in ("PNG", "JPEG") and max(size) <= 1568:
+        return base64.b64encode(data).decode(), f"{size[0]}x{size[1]}", len(data)
+    im.thumbnail((1568, 1568))
+    buf = io.BytesIO()
+    if im.mode in ("RGBA", "LA", "P"):
+        im.convert("RGBA").save(buf, "PNG")
+    else:
+        im.convert("RGB").save(buf, "JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode(), f"{im.size[0]}x{im.size[1]}", buf.tell()
 
 
 # --------------------------------------------------------------------------- #
@@ -193,38 +247,81 @@ class Api:
     def mem_delete(self, i):
         return self._req("DELETE", f"/v1/memory/{i}")
 
-    def chat(self, agent, messages, env, cancel=None):
-        """Один запрос. Идёт в отдельном потоке, чтобы его можно было прервать (Esc, /now)."""
+    def chat(self, agent, messages, env, cancel=None, on_event=None):
+        """Один запрос. Идёт в отдельном потоке, чтобы его можно было прервать (Esc, /now).
+        Ответ приходит потоком событий (/v1/chat/stream): on_event(ev) вызывается по мере генерации
+        (start, gen_start, tok, ping), последнее событие done несёт результат. При отмене соединение
+        закрывается, и сервер прекращает генерацию. Со старым сервером без стриминга - обычный /v1/chat."""
         box = {}
+        payload = {"agent": agent, "messages": messages, "env": env}
 
         def work():
             try:
-                box["r"] = self.s.post(f"{self.url}/v1/chat", timeout=(10, 900),
-                                       json={"agent": agent, "messages": messages, "env": env})
+                r = self.s.post(f"{self.url}/v1/chat/stream", timeout=(10, 1800), stream=True, json=payload)
+                box["r"] = r
+                if r.status_code == 404:  # старый сервер
+                    r.close()
+                    r = box["r"] = self.s.post(f"{self.url}/v1/chat", timeout=(10, 900), json=payload)
+                    if r.status_code == 200:
+                        box["done"] = r.json()
+                    else:
+                        box["bad"] = r
+                    return
+                if r.status_code != 200:
+                    box["bad"] = r
+                    return
+                for line in r.iter_lines():
+                    if box.get("cancelled"):
+                        break  # поток чтения сам выходит и закрывает соединение: сервер остановит модель
+                    if not line:
+                        continue
+                    ev = json.loads(line)
+                    t = ev.get("t")
+                    if t == "done":
+                        box["done"] = {k: v for k, v in ev.items() if k != "t"}
+                        break
+                    if t == "error":
+                        box["err"] = ev
+                        break
+                    if on_event is not None:
+                        on_event(ev)
             except Exception as e:
-                box["e"] = e
+                if not box.get("cancelled"):
+                    box["e"] = e
+            finally:
+                r = box.get("r")
+                if r is not None and not box.get("bad"):
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
 
         th = threading.Thread(target=work, daemon=True)
         th.start()
         while th.is_alive():
             th.join(0.15)
             if cancel is not None and cancel.is_set():
-                raise Cancelled()  # ответ, который придёт позже, просто выбрасывается
+                box["cancelled"] = True
+                r = box.get("r")
+                if r is not None:  # закрываем в фоне: close() может ждать, пока поток чтения отпустит соединение
+                    threading.Thread(target=lambda: r.close(), daemon=True).start()  # сервер увидит обрыв и остановит модель
+                raise Cancelled()
         if "e" in box:
             raise ApiError(f"connection error: {box['e']}", True)
-        r = box["r"]
-        if r.status_code != 200:
-            raise self._fail(r)
-        try:
-            return r.json()
-        except ValueError:
-            raise ApiError("server returned invalid JSON", True)
+        if "bad" in box:
+            raise self._fail(box["bad"])
+        if "err" in box:
+            raise ApiError(str(box["err"].get("detail", "server error")), True)
+        if "done" not in box:
+            raise ApiError("connection lost while the model was generating", True)
+        return box["done"]
 
 
 # --------------------------------------------------------------------------- #
 # Локальные утилиты
 # --------------------------------------------------------------------------- #
-def truncate(s, n=MAX_OUT):
+def truncate(s, n=None):
+    n = n or LIM["out"]
     if len(s) <= n:
         return s
     h = n * 2 // 3
@@ -279,11 +376,26 @@ def human(n):
 
 
 def html_to_text(h):
-    h = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", h)
+    h = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", h)
     h = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article)>", "\n", h)
     h = html.unescape(re.sub(r"(?s)<[^>]+>", "", h))
     h = re.sub(r"[ \t\r\f\v]+", " ", h)
     return re.sub(r"\n\s*\n+", "\n\n", h).strip()
+
+
+def html_links(raw, base, limit=40):
+    """Ссылки страницы (текст, абсолютный URL): модель может перейти по ним на следующую страницу."""
+    out, seen = [], set()
+    for m in re.finditer(r"""(?is)<a\s[^>]*?href\s*=\s*["']([^"'#][^"']*)["'][^>]*>(.*?)</a>""", raw):
+        url = urllib.parse.urljoin(base, html.unescape(m.group(1)).strip())
+        text = html_to_text(m.group(2)).replace("\n", " ").strip()
+        if not url.startswith(("http://", "https://")) or url in seen or len(text) < 3:
+            continue
+        seen.add(url)
+        out.append((text[:80], url))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def kill_tree(p):
@@ -559,7 +671,10 @@ class Project:
 
     # ---- контекст разговора
     def save_context(self, messages, todos):
-        cut = [{**m, "content": str(m["content"])[:4000]} for m in messages[-120:]]
+        cut = []
+        for m in messages[-120:]:  # картинки в файл контекста не кладём (мегабайты base64)
+            c = str(m["content"])[:4000] + (" [image not restored]" if m.get("images") else "")
+            cut.append({k: v for k, v in {**m, "content": c}.items() if k != "images"})
         while cut and cut[0]["role"] != "user":
             cut.pop(0)
         self.write("context.json", {"saved": now_iso(), "messages": cut, "todos": [list(t) for t in todos]})
@@ -606,6 +721,15 @@ class Ui:
         self.hint, self.hint_until = "", 0.0
         self.dirname = ""
         self.last_ctrl_c = 0.0
+        self.gen = None  # прогресс текущего запроса к модели: модель, токены, ток/с, время (см. gen_text)
+        self.sim = None  # (console.status, gen) в простом режиме
+        self.cancel_reason = ""  # "stop" (Esc/Стоп) или "now" (/now): от этого зависит, можно ли вернуть сообщение
+        self.stopped = None  # прерванное стопом сообщение: ↑ вернёт его в строку ввода
+        self.edit_item, self.edit_slot, self.edit_text = None, 0, ""  # сообщение, взятое из очереди на правку
+        self.on_recall = None  # callback App: откатить контекст прерванного хода
+        self.t_ins = self.t_paste_nl = 0.0  # время последнего ввода символа / переноса строки от вставки
+        self.arrow_history = False  # ↑/↓ листают историю (см. client_config.json: arrow_history)
+        self.show_input = False  # пока модель работает, поле ввода спрятано; клавиша t показывает/прячет его
 
     # ---- служебное
     def invalidate(self):
@@ -625,13 +749,79 @@ class Ui:
         self.invalidate()
 
     @contextlib.contextmanager
-    def working(self, text):
+    def working(self, text, gen=None):
         if self.interactive:
             self.set_status(text)
-            yield
-        else:
-            with console.status(f"[dim]{text}[/]"):
+            self.gen = gen
+            try:
                 yield
+            finally:
+                self.gen = None
+        else:
+            with console.status(f"[dim]{text}[/]") as st:
+                self.sim = (st, gen)
+                try:
+                    yield
+                finally:
+                    self.sim = None
+
+    @staticmethod
+    def gen_text(g):
+        """Строка статуса запроса: «main · gemma4-max генерирует · 1234 ток · 36.1 ток/с · 34 с»."""
+        head = f"{g['agent']} · "
+        if g["phase"] == "wait":
+            return head + "ждёт модель"
+        if g["phase"] == "prompt":
+            est = f" (~{ktok(g['prompt_est'])} ток)" if g.get("prompt_est") else ""
+            return head + f"{g['model']} читает промпт{est} · {int(time.time() - g['t0'])} с"
+        el = time.time() - g["t_first"]
+        tps = f"{g['tps']:.1f}" if g["tps"] else "…"
+        return head + f"{g['model']} генерирует · {g['n']} ток · {tps} ток/с · {int(el)} с"
+
+    def gen_changed(self):
+        """Вызывается из потока запроса при каждом событии сервера."""
+        if self.interactive:
+            self.invalidate()
+        elif self.sim and self.sim[1]:
+            try:
+                self.sim[0].update(f"[dim]{escape(self.gen_text(self.sim[1]))}[/]")
+            except Exception:
+                pass
+
+    @property
+    def hidden(self):
+        """Поле ввода спрятано: идёт ход, нет вопроса к пользователю и поле не вызвано клавишей t."""
+        return self.busy and self.pending is None and not self.show_input
+
+    def set_input(self, show):
+        self.show_input = bool(show)
+        self.invalidate()
+
+    def take_injections(self):
+        """Сообщения из очереди, которые уйдут модели при ближайшем обращении к ней - прямо в текущем ходе,
+        не дожидаясь его конца. Команды (/clear и т.п.) не трогаем: они ждут своей очереди, и сообщения за ними тоже."""
+        out = []
+        with self.cond:
+            while self.queue and not self.queue[0]["text"].startswith("/"):
+                out.append(self.queue.pop(0))
+        if out:
+            self.invalidate()
+        return out
+
+    def drop_queue(self, i):
+        it = self.pop_queue(i)
+        if it is not None:
+            self.note("удалено из очереди: " + clip(it["text"].replace("\n", " "), 60))
+        return it
+
+    def discard_edit(self, buf):
+        """Ctrl+X: выбросить сообщение, которое сейчас правится (оно уже вынуто из очереди)."""
+        if self.edit_item is None or buf.text != self.edit_text:
+            return False
+        self.edit_item, self.edit_text = None, ""
+        buf.text = ""
+        self.note("сообщение удалено из очереди")
+        return True
 
     def check(self):
         if self.cancel.is_set() or self.quit:
@@ -651,6 +841,8 @@ class Ui:
                 if self.queue and not self.paused:
                     item = self.queue.pop(0)
                     self.busy, self.cancel, self.status, self.since = True, threading.Event(), "", time.time()
+                    self.cancel_reason, self.stopped = "", None  # новый ход: вернуть прерванное уже нельзя
+                    self.show_input = False  # на время хода поле ввода прячется (клавиша t - показать)
                     return item
                 self.cond.wait(0.3)
         return None
@@ -695,8 +887,9 @@ class Ui:
             self.paused = False
             self.cond.notify_all()
         if ev is not None:
+            self.cancel_reason = "stop"
             ev.set()
-            self.note("останавливаю…")
+            self.note("останавливаю… потом ↑ вернёт сообщение на правку")
         else:
             self.note("сейчас ничего не выполняется")
 
@@ -713,6 +906,8 @@ class Ui:
             self.queue.insert(0, item)
             self.paused = False
             ev = self.cancel if self.busy else None
+            if ev is not None:
+                self.cancel_reason = "now"
             self.cond.notify_all()
         if ev is not None:
             ev.set()
@@ -727,21 +922,66 @@ class Ui:
         self.invalidate()
         return it
 
+    def _load(self, buf, it, slot):
+        self.show_input = True  # правка сообщения - поле ввода должно быть видно
+        buf.text = it["text"]
+        buf.cursor_position = len(buf.text)
+        self.edit_item, self.edit_slot, self.edit_text = it, slot, it["text"]
+
     def edit_queue(self, i=None):
-        """Вернуть сообщение из очереди в строку ввода (↑ или клик по нему)."""
-        it = self.pop_queue(len(self.queue) - 1 if i is None else i)
+        """Вернуть сообщение из очереди в строку ввода (клик по нему или /edit N)."""
+        with self.cond:
+            idx = len(self.queue) - 1 if i is None else i
+        it = self.pop_queue(idx)
         if it is None:
             return False
         s = self.session
         running = s is not None and getattr(s.app, "is_running", False)
         if running:
             buf = s.default_buffer
-            buf.text = (buf.text + "\n" + it["text"]) if buf.text.strip() else it["text"]
-            buf.cursor_position = len(buf.text)
+            self.show_input = True
+            if buf.text.strip():  # строка занята: дописываем, позицию в очереди не запоминаем
+                buf.text = buf.text + "\n" + it["text"]
+                buf.cursor_position = len(buf.text)
+            else:
+                self._load(buf, it, idx)
         else:  # вызвано командой /edit: текст попадёт в следующую строку ввода
             self.prefill = it["text"]
+            self.edit_item, self.edit_slot, self.edit_text = it, idx, it["text"]
         self.invalidate()
         return True
+
+    def recall(self, buf):
+        """↑ на пустой строке: последнее сообщение из очереди; если очередь пуста - сообщение, прерванное стопом.
+        Повторный ↑ (текст не менялся) возвращает его на место и берёт предыдущее из очереди."""
+        with self.cond:
+            if self.edit_item is not None and buf.text == self.edit_text and self.queue:
+                self.queue.insert(min(self.edit_slot, len(self.queue)), self.edit_item)
+                target = self.edit_slot - 1 if self.edit_slot > 0 else len(self.queue) - 1
+                target = max(0, min(target, len(self.queue) - 1))
+                self.edit_item = None
+                self._load(buf, self.queue.pop(target), target)
+            elif not buf.text and self.queue:
+                slot = len(self.queue) - 1
+                self._load(buf, self.queue.pop(), slot)
+            elif not buf.text and self.stopped is not None:
+                rec, self.stopped = self.stopped, None
+                rolled = bool(self.on_recall and self.on_recall(rec))
+                item = {"text": rec["text"]}
+                if rec.get("images"):
+                    item["images"] = rec["images"]
+                self._load(buf, item, 0)
+                self.note("сообщение возвращено на правку" + (" · контекст откатан до него" if rolled else ""), 6)
+        self.invalidate()
+
+    def take_edit(self):
+        """(исходное сообщение, позиция в очереди), если пользователь правил сообщение из очереди; иначе (None, None)."""
+        it, slot = self.edit_item, self.edit_slot
+        self.edit_item, self.edit_text = None, ""
+        return (it, slot) if it is not None else (None, None)
+
+    def mark_input(self, _=None):
+        self.t_ins = time.monotonic()
 
     def take_prefill(self):
         t, self.prefill = self.prefill, ""
@@ -820,6 +1060,8 @@ class Ui:
             hint = (f" [{'/'.join(q['choices'])}{'/текст' if q['allow_text'] else ''}]"
                     if q["kind"] == "choice" else "")
             return [("class:qtext", f"{q['prompt']}{hint} "), ("class:arrow", "› ")]
+        if self.hidden:
+            return [("class:tbtext", "  t - написать сообщение (попадёт в очередь и уйдёт модели при следующем обращении)")]
         return [("class:dirname", f"{self.dirname} "), ("class:arrow", "› ")]
 
     def _click(self, fn):
@@ -849,7 +1091,8 @@ class Ui:
 
         for i, it in enumerate(queue[:4]):
             add("class:tbq", f" ⏳{i + 1} ", self._click(lambda i=i: self.edit_queue(i)))
-            add("class:tbtext", " " + clip(it["text"].replace("\n", " ⏎ "), max(10, cols - 10)) + "\n")
+            add("class:btn-n", " ✕ ", self._click(lambda i=i: self.drop_queue(i)))
+            add("class:tbtext", " " + ("🖼 " if it.get("images") else "") + clip(it["text"].replace("\n", " ⏎ "), max(10, cols - 12)) + "\n")
         if len(queue) > 4:
             add("class:tbtext", f"    … ещё {len(queue) - 4}\n")
         if q is not None:
@@ -867,17 +1110,20 @@ class Ui:
                 add("class:tbwarn", " ⏸ на паузе ")
             else:
                 spin = self.SPIN[int(time.time() * 10) % len(self.SPIN)]
-                add("class:tbtext", f" {spin} {status} · {int(time.time() - since)} с ")
+                g = self.gen
+                label = self.gen_text(g) if g else f"{status} · {int(time.time() - since)} с"
+                add("class:tbtext", f" {spin} {label} ")
             if paused:
                 btn("▶ Продолжить", self.resume)
             else:
                 btn("⏸ Пауза", self.pause)
             btn("■ Стоп", self.stop)
+            add("class:tbtext", "t - поле ввода" if self.hidden else "t/Ctrl+T - спрятать поле")
         elif paused:
             add("class:tbwarn", " ⏸ пауза ")
             btn("▶ Продолжить", self.resume)
         elif not hint:
-            add("class:tbtext", " / команды · ↑ история и правка очереди · Alt+Enter новая строка · Ctrl+D выход")
+            add("class:tbtext", " / команды · ↑ правка очереди или прерванного сообщения · Alt+Enter новая строка · Ctrl+D выход")
         if hint:
             add("class:tbwarn", "  " + hint)
         return out
@@ -895,6 +1141,7 @@ class Executor:
         self.bg, self.bg_seq, self.todos = {}, 0, []
         self.depth = 0  # для отступов в выводе субагентов
         self.spawn = None  # callback для spawn_agent
+        self.images = []  # картинки, загруженные view_image: уйдут модели вместе с результатом инструмента
 
     # ---- вывод/подтверждения
     def out(self, r):
@@ -983,7 +1230,41 @@ class Executor:
         res = "\n".join(f"{i:>5}\t{l}" for i, l in enumerate(chunk, off))
         if off - 1 + lim < len(lines):
             res += f"\n... [{len(lines)} lines total, use offset/limit to read more]"
-        return truncate(res or "(empty file)", 20000)
+        return truncate(res or "(empty file)", LIM["read"])
+
+    def take_images(self):
+        imgs, self.images = self.images, []
+        return imgs
+
+    def t_view_image(self, a):
+        src = a["path"].strip()
+        if re.match(r"^https?://", src):
+            if not self.ask("web", Text(f"\nFetch image {src}", "bold"), urllib.parse.urlparse(src).hostname or src):
+                return self.denied()
+            r = requests.get(src, timeout=20, stream=True, headers={"User-Agent": "Mozilla/5.0 MiniCode"})
+            ctype = r.headers.get("content-type", "")
+            if r.status_code != 200:
+                raise ToolError(f"HTTP {r.status_code}")
+            if ctype and not ctype.startswith("image/"):
+                raise ToolError(f"Not an image: {ctype}")
+            data = b""
+            for chunk in r.iter_content(65536):
+                data += chunk
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise ToolError("Image is too large.")
+            name = src
+        else:
+            path = self.resolve(src)
+            if not path.is_file():
+                raise ToolError(f"File not found: {src}")
+            if path.suffix.lower() not in IMAGE_EXT:
+                raise ToolError(f"Not an image file ({', '.join(IMAGE_EXT)}): {src}")
+            if path.stat().st_size > MAX_IMAGE_BYTES:
+                raise ToolError("Image is too large.")
+            data, name = path.read_bytes(), path.name
+        b64, dims, size = image_to_b64(data, name)
+        self.images.append(b64)
+        return f"Image loaded: {name} ({dims}, {size // 1024} KB). It is attached to the next message: look at it now."
 
     def t_write_file(self, a):
         path = self.resolve(a["path"])
@@ -1147,7 +1428,7 @@ class Executor:
         if not res:
             return "No matches."
         head = f"{n} match(es)" + (" - limit reached, narrow the search (path/include/exclude)" if n >= limit else "")
-        return truncate(head + "\n" + "\n".join(res), 12000)
+        return truncate(head + "\n" + "\n".join(res), LIM["search"])
 
     def t_multi_edit(self, a):
         path = self.resolve(a["path"])
@@ -1267,13 +1548,34 @@ class Executor:
             raise ToolError("URL must start with http:// or https://")
         if not self.ask("web", Text(f"\nFetch {url}", "bold"), urllib.parse.urlparse(url).hostname or url):
             return self.denied()
-        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 MiniCode"})
+        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 MiniCode", "Accept-Language": "ru,en;q=0.8"})
         ctype = r.headers.get("content-type", "")
         if ctype and not any(x in ctype for x in ("text", "json", "xml", "javascript")):
             raise ToolError(f"Unsupported content type: {ctype}")
-        body = html_to_text(r.text) if "html" in ctype else r.text
-        mx = max(500, min(int(a.get("max_chars") or 6000), 20000))
-        return f"[HTTP {r.status_code}]\n" + truncate(body, mx)
+        if "charset" not in ctype.lower() and (r.encoding or "").lower() == "iso-8859-1":
+            r.encoding = r.apparent_encoding  # сервер не назвал кодировку: requests по умолчанию читает как latin-1
+        raw, title, links = r.text, "", []
+        if "html" in ctype:
+            m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+            title = html_to_text(m.group(1)).replace("\n", " ").strip() if m else ""
+            body = html_to_text(raw)
+            if str(a.get("links") or "").lower() in ("1", "true", "yes"):
+                links = html_links(raw, r.url)
+        else:
+            body = raw
+        mx = max(500, min(int(a.get("max_chars") or 6000), LIM["fetch"]))
+        try:
+            off = max(0, int(a.get("offset") or 0))
+        except ValueError:
+            off = 0
+        chunk, total = body[off:off + mx], len(body)
+        head = f"[HTTP {r.status_code}] {r.url}" + (f"\nTitle: {title}" if title else "")
+        head += f"\n[characters {off}-{off + len(chunk)} of {total}" + (
+            f"; the page continues: call web_fetch again with offset={off + len(chunk)}]" if off + len(chunk) < total else "]")
+        res = head + "\n\n" + (chunk or "(no text at this offset)")
+        if links:
+            res += "\n\nLinks:\n" + "\n".join(f"- {t} - {u}" for t, u in links)
+        return res
 
     def t_web_search(self, a):
         q = a["query"].strip()
@@ -1390,15 +1692,62 @@ if HAVE_PT:
                         yield Completion(str(i), start_position=-len(rest), display_meta=clip(it["text"], 60))
 
 
+PASTE_GAP = 0.05  # сек: символы и Enter, пришедшие быстрее, - это вставка из буфера, а не набор руками
+
+
 def build_keys(ui):
     kb = KeyBindings()
-    empty = Condition(lambda: not get_app().current_buffer.text)
-    has_queue = Condition(lambda: bool(ui.queue))
     active = Condition(lambda: ui.busy or ui.pending is not None)
+    not_slash = Condition(lambda: not get_app().current_buffer.text.startswith("/"))
+    last_vert = [0.0]
+    hidden = Condition(lambda: ui.hidden)
+    shown_empty = Condition(lambda: ui.busy and ui.pending is None and ui.show_input
+                            and not get_app().current_buffer.text)
+
+    # Пока модель работает, поле ввода спрятано. t (в русской раскладке это клавиша «е») показывает его;
+    # на пустом поле t или Ctrl+T прячут снова. Остальные клавиши в спрятанном поле игнорируются.
+    # Сообщение, которое начинается с латинской «t», начните с пробела.
+    for ch in ("t", "T", "е", "Е"):
+        @kb.add(ch, filter=hidden)
+        def _(event):
+            ui.set_input(True)
+
+    @kb.add("t", filter=shown_empty)
+    def _(event):
+        if time.monotonic() - ui.t_ins < PASTE_GAP:
+            event.current_buffer.insert_text("t")  # часть вставленного текста, а не нажатие
+        else:
+            ui.set_input(False)
+
+    @kb.add("c-t", filter=shown_empty)
+    def _(event):
+        ui.set_input(False)
+
+    @kb.add("<any>", filter=hidden)
+    def _(event):
+        pass  # поле спрятано: случайные нажатия не попадают в текст
+
+    @kb.add("delete", filter=Condition(lambda: ui.edit_item is not None and get_app().current_buffer.text == ui.edit_text))
+    def _(event):  # Delete на неизменённом сообщении, взятом из очереди = удалить его из очереди
+        ui.discard_edit(event.current_buffer)
+
+    def vert_burst():
+        """Колесо мыши и тачпад терминал превращает в серию стрелок ↑↓ подряд. Серия - не нажатие."""
+        now = time.monotonic()
+        burst, last_vert[0] = now - last_vert[0] < 0.12, now
+        return burst
 
     @kb.add("enter")
     def _(event):
         buf = event.current_buffer
+        now = time.monotonic()
+        # Вставка многострочного текста: терминал без bracketed paste (Windows и др.) присылает каждый перевод
+        # строки как нажатие Enter, и первая же строка уходила как готовое сообщение. Enter, пришедший
+        # сразу за символом (или при непустой очереди необработанных клавиш), - это вставка: только перенос строки.
+        if now - ui.t_ins < PASTE_GAP or event.app.key_processor.input_queue:
+            ui.t_paste_nl = now
+            buf.insert_text("\n")
+            return
         text = buf.text
         if text.startswith("/") and " " not in text and "\n" not in text:
             name, cs = text.lower(), buf.complete_state
@@ -1421,13 +1770,57 @@ def build_keys(ui):
         buf.validate_and_handle()
 
     @kb.add("escape", "enter")  # Alt+Enter
-    @kb.add("c-j")
     def _(event):
         event.current_buffer.insert_text("\n")
 
-    @kb.add("up", filter=has_queue & empty & ~has_completions)
-    def _(event):  # как в Claude Code: ↑ достаёт последнее сообщение из очереди на правку
-        ui.edit_queue(None)
+    @kb.add("c-j")
+    def _(event):
+        buf = event.current_buffer
+        if time.monotonic() - ui.t_paste_nl < 0.03 and buf.text.endswith("\n"):
+            return  # «\r\n» из вставки: перенос уже вставлен по «\r», второй не нужен
+        buf.insert_text("\n")
+
+    @kb.add("tab", filter=not_slash & ~has_completions)
+    def _(event):  # Tab в обычном тексте (в том числе во вставленном коде) - отступ, а не потеря символа
+        event.current_buffer.insert_text("    ")
+
+    @kb.add("up", filter=~has_completions)
+    def _(event):
+        # ↑: по многострочному тексту; на пустой строке - правка очереди / прерванного сообщения.
+        # История прошлых промптов по ↑↓ больше не подставляется сама (arrow_history в client_config.json).
+        b = event.current_buffer
+        if b.document.cursor_position_row > 0:
+            b.cursor_up()
+            return
+        if vert_burst():
+            return
+        if not b.text or (ui.edit_item is not None and b.text == ui.edit_text):
+            if ui.queue or ui.stopped is not None or ui.edit_item is not None:
+                ui.recall(b)
+                return
+        if ui.arrow_history:
+            b.history_backward()
+
+    @kb.add("down", filter=~has_completions)
+    def _(event):
+        b = event.current_buffer
+        if b.document.cursor_position_row < b.document.line_count - 1:
+            b.cursor_down()
+            return
+        if ui.arrow_history and not vert_burst():
+            b.history_forward()
+
+    @kb.add("right", filter=has_completions)
+    def _(event):  # при открытом меню подсказок стрелки не подставляют чужой текст, а просто двигают курсор
+        b = event.current_buffer
+        b.complete_state = None
+        b.cursor_right()
+
+    @kb.add("left", filter=has_completions)
+    def _(event):
+        b = event.current_buffer
+        b.complete_state = None
+        b.cursor_left()
 
     @kb.add("escape", filter=active & ~has_completions)
     def _(event):
@@ -1483,6 +1876,10 @@ class App:
         ui.dirname = root.name or "/"
         self.messages = []
         self.last_usage = None
+        set_limits(info.get("context_limit"))
+        self.ctx_used, self.ctx_chars, self.cpt = 0, 0, 2.5  # заполненность контекста по последнему ответу сервера
+        self.turn_id, self.turn_gen = 0, [0, 0.0]  # номер хода; токены и секунды генерации за ход
+        ui.on_recall = self.rollback
         self.stats = {"calls": 0, "prompt": 0, "completion": 0, "tools": Counter(), "start": time.time()}
         self.env = {"working_directory": str(root), "os": platform.platform(),
                     "shell": os.environ.get("COMSPEC") or os.environ.get("SHELL", "sh"),
@@ -1490,13 +1887,89 @@ class App:
 
     @staticmethod
     def slim(messages, keep=6, limit=600):
-        """Старые результаты инструментов урезаются, чтобы не забивать маленький контекст модели."""
+        """Маленькое окно: старые результаты инструментов урезаются на каждом запросе, чтобы не забивать контекст."""
         out = []
         for i, m in enumerate(messages):
             if m["role"] == "tool" and i < len(messages) - keep and len(m["content"]) > limit:
                 m = {**m, "content": m["content"][:limit] + f"\n... [{len(m['content']) - limit} chars of old output omitted]"}
             out.append(m)
         return out
+
+    @staticmethod
+    def chars(messages):
+        return sum(len(str(m.get("content", ""))) + 8 for m in messages)
+
+    def maybe_compact(self, messages):
+        """Большое окно (например 250k): историю НЕ режем на каждом запросе. Любое изменение старых сообщений
+        сдвигает префикс промпта, и Ollama приходится заново считать весь контекст вместо того, чтобы взять его из
+        кэша. Поэтому ждём, пока контекст заполнится на ~85%, и сжимаем один раз сразу до ~55%:
+        сначала старые результаты инструментов, потом самые старые ходы целиком."""
+        lim = int(self.info.get("context_limit") or 0)
+        if lim < 32768 or not self.ctx_used:
+            return
+        room = lim - int(self.info["limits"].get("max_new_tokens", 4096))
+        cpt = max(1.0, self.cpt)
+        est = self.ctx_used + (self.chars(messages) - self.ctx_chars) / cpt
+        if est < room * 0.85:
+            return
+        target, before, dropped = room * 0.55, est, 0
+        for m in messages[:-10]:
+            if m["role"] == "tool" and len(m["content"]) > 800:
+                cut = len(m["content"]) - 800
+                m["content"] = m["content"][:800] + f"\n... [{cut} chars of old output removed to free context]"
+                est -= (cut - 60) / cpt
+        if est > target:
+            users = [i for i, m in enumerate(messages) if m["role"] == "user"]
+            cut_to = 0
+            for j in users[1:]:  # последний ход остаётся всегда
+                if est <= target:
+                    break
+                est -= self.chars(messages[cut_to:j]) / cpt
+                cut_to = j
+            if cut_to:
+                dropped = cut_to
+                del messages[:cut_to]
+                messages.insert(0, {"role": "user", "content": (
+                    f"[The earlier part of this conversation ({cut_to} messages) was removed to free context. "
+                    "Continue from the messages below; re-read files or use memory_read if you need old details.]")})
+        self.ctx_used, self.ctx_chars = int(est), self.chars(messages)
+        console.print(f"[dim]↻ контекст сжат: ~{ktok(before)} → ~{ktok(est)} ток из {ktok(lim)}"
+                      + (f" (удалено старых сообщений: {dropped})" if dropped else " (урезаны старые результаты инструментов)")
+                      + "[/]")
+        self.save_state()
+
+    def inject_queue(self, messages):
+        """Сообщения, набранные пользователем, пока модель работала, добавляются в разговор перед ближайшим
+        обращением к ней. Если обращений больше не будет (ход закончился), они пойдут отдельными ходами."""
+        for it in self.ui.take_injections():
+            console.print(Text.assemble(("↳ ", "bold green"), (clip(it["text"], 300), ""), ("  (добавлено в ход)", "dim")))
+            m = {"role": "user", "content": "[The user sent a new message while you were working. Take it into account "
+                 "now: adjust your plan, answer it, or finish the current work first.]\n" + it["text"]}
+            if it.get("images"):
+                m["images"] = it["images"]
+            messages.append(m)
+
+    def prune_images(self, messages):
+        """Картинки остаются только в последних max_images сообщениях (остальные - заглушкой): они дорого стоят в токенах
+        и в каждом запросе уходили бы по сети заново."""
+        keep = max(1, int(self.info.get("max_images", 4)))
+        with_img = [m for m in messages if m.get("images")]
+        for m in with_img[:-keep]:
+            n = len(m.pop("images"))
+            m["content"] = str(m["content"]) + f"\n[{n} image(s) removed from context to save space]"
+
+    def rollback(self, rec):
+        """↑ после стопа вернул сообщение на правку: убираем из контекста этот прерванный ход целиком,
+        чтобы исправленное сообщение не дублировало старое. Только если после него ничего не запускалось."""
+        if self.ui.busy or rec.get("turn") != self.turn_id:
+            return False
+        idx = next((i for i, m in enumerate(self.messages) if m is rec["first"]), None)
+        if idx is None:  # ход уже вытеснен сжатием контекста
+            return False
+        del self.messages[idx:]
+        self.ctx_used = 0
+        self.save_state()
+        return True
 
     def say(self, text, final):
         if not text:
@@ -1522,11 +1995,31 @@ class App:
     def call_model(self, agent, messages):
         """Запрос к модели. Временные сбои (сеть, 5xx, занято) переживаются: повторы, затем пауза до /resume."""
         ui, delay, tries = self.ui, 2, 0
+        small = int(self.info.get("context_limit") or 0) < 32768
         while True:
             ui.check()
+            g = {"agent": agent, "model": self.info["model"], "phase": "wait", "n": 0, "tps": 0.0,
+                 "t0": time.time(), "t_first": None, "prompt_est": 0}
+
+            def on_event(ev, g=g):
+                t = ev.get("t")
+                if t == "start":
+                    g["model"], g["prompt_est"] = ev.get("model", g["model"]), ev.get("prompt_est", 0)
+                elif t == "gen_start":
+                    g["phase"], g["t0"] = "prompt", time.time()
+                elif t == "tok":
+                    el = float(ev.get("el") or 0.0)
+                    g["phase"], g["n"] = "gen", ev["n"]
+                    if g["t_first"] is None:
+                        g["t_first"] = time.time() - el
+                    g["tps"] = ev["n"] / el if el > 0.3 else 0.0
+                else:
+                    return  # ping: сервер жив
+                ui.gen_changed()
+
             try:
-                with ui.working(f"{agent} · ждёт модель"):
-                    return self.api.chat(agent, self.slim(messages), self.env, ui.cancel)
+                with ui.working(f"{agent} · ждёт модель", g):
+                    return self.api.chat(agent, self.slim(messages) if small else messages, self.env, ui.cancel, on_event)
             except ApiError as e:
                 if not e.transient:
                     raise
@@ -1552,8 +2045,19 @@ class App:
             ui.check()
             ui.wait_resume()  # пауза действует между шагами
             step += 1
+            main = messages is self.messages
+            if main:
+                self.maybe_compact(messages)
+                self.prune_images(messages)
+                if messages[-1]["role"] == "tool":  # ход в разгаре: сообщения из очереди уходят модели прямо сейчас
+                    self.inject_queue(messages)
             r = self.call_model(agent, messages)
             self.last_usage = u = r.get("usage") or {}
+            if main:  # по ответу сервера знаем, сколько занимает контекст, и калибруем оценку для сжатия
+                self.ctx_used = u.get("ctx_used") or u.get("prompt_tokens", 0)
+                self.ctx_chars, self.cpt = self.chars(messages), u.get("cpt") or self.cpt
+            self.turn_gen[0] += u.get("gen_tokens", 0)
+            self.turn_gen[1] += u.get("gen_seconds", 0.0)
             self.stats["calls"] += 1
             self.stats["prompt"] += u.get("prompt_tokens", 0)
             self.stats["completion"] += u.get("completion_tokens", 0)
@@ -1590,7 +2094,11 @@ class App:
             preview = "\n".join(l[:160] for l in result.splitlines()[:5])
             style = "red" if result.startswith("ERROR") else "dim"
             self.ex.out(Text("  ⎿ " + preview.replace("\n", "\n    "), style))
-            messages.append({"role": "tool", "name": name, "content": result})
+            tool_msg = {"role": "tool", "name": name, "content": result}
+            imgs = self.ex.take_images()
+            if imgs:
+                tool_msg["images"] = imgs
+            messages.append(tool_msg)
         if self.ex.depth == 0 and ui.ask(f"Достигнут лимит шагов ({max_steps}). Продолжить ещё столько же?",
                                          "choice", "yn", "n")[0] == "y":
             return self.loop(agent, messages, max_steps)
@@ -1609,11 +2117,14 @@ class App:
         if not u or "tokens_today" not in u:
             return
         line = f"tokens today: {u['tokens_today']}/{u['tokens_per_day']}"
-        lim, used = u.get("context_limit"), u.get("prompt_tokens", 0)
+        lim, used = u.get("context_limit"), u.get("ctx_used") or u.get("prompt_tokens", 0)
         if lim:
-            line += f" · контекст: {used}/{lim} ({100 * used / lim:.0f}%)"
+            line += f" · контекст: {ktok(used)}/{ktok(lim)} ({100 * used / lim:.0f}%)"
+        n, sec = self.turn_gen
+        if n and sec > 0:
+            line += f" · генерация: {n} ток · {n / sec:.1f} ток/с · {fmt_dur(sec)}"
         console.print(f"[dim]{line}  (/stats for details)[/]")
-        if lim and used / lim >= 0.85:
+        if lim and lim < 32768 and used / lim >= 0.85:
             console.print("[yellow]⚠ контекст почти заполнен: старые сообщения отбрасываются, и модель может потерять "
                           "задачу. Важное сохраните в память (/memory add ...), затем /clear.[/]")
 
@@ -1643,9 +2154,14 @@ class App:
     def turn(self, item):
         text = item["text"]
         started, t0 = datetime.now(), time.time()
+        self.turn_id += 1
+        self.turn_gen = [0, 0.0]
         self.header(started, text if item.get("echo") else None)
         self.refresh_env()
-        self.messages.append({"role": "user", "content": text})
+        first = {"role": "user", "content": text}
+        if item.get("images"):
+            first["images"] = item["images"]
+        self.messages.append(first)
         mark = "✓ завершено"
         try:
             self.loop("main", self.messages, self.info["settings"]["max_steps"])
@@ -1654,6 +2170,9 @@ class App:
             mark = "■ прервано"
             if self.messages[-1]["role"] == "assistant":
                 self.messages.append({"role": "tool", "name": "system", "content": "Interrupted by user."})
+            if self.ui.cancel_reason == "stop":  # остановил пользователь (не /now): ↑ вернёт сообщение на правку
+                self.ui.stopped = {"text": text, "images": item.get("images"), "first": first, "turn": self.turn_id}
+                console.print("[dim]↑ вернёт это сообщение в строку ввода на правку[/]")
         except ApiError as e:
             mark = "✗ ошибка сервера"
             console.print(f"[red]server error: {escape(str(e))}[/]\n"
@@ -1714,13 +2233,19 @@ class App:
             finally:
                 ui.finish()
 
-    def enqueue(self, item):
+    def enqueue(self, item, slot=None):
+        """slot: позиция в очереди (сообщение, которое правили, возвращается на своё место, а не в конец)."""
         ui = self.ui
         with ui.cond:
             waiting = ui.busy or bool(ui.queue) or ui.paused
             item["echo"] = bool(item.get("echo")) or waiting
-            ui.queue.append(item)
-            n = len(ui.queue)
+            if slot is None:
+                ui.queue.append(item)
+                n = len(ui.queue)
+            else:
+                slot = max(0, min(slot, len(ui.queue)))
+                ui.queue.insert(slot, item)
+                n = slot + 1
             ui.cond.notify_all()
         if waiting:
             console.print(f"[dim]⏳ в очереди #{n} · ↑ изменить · /now отправить сразу · /queue[/]")
@@ -1733,6 +2258,7 @@ class App:
         console.print(f"[bold]MiniCode[/] · client [cyan]{i['client']}[/] · model [cyan]{escape(i['model'])}[/]")
         console.print(f"[dim]dir: {self.ex.root}\n"
                       f"tokens today: {u['tokens']}/{lim['tokens_per_day']} · "
+                      f"контекст: {ktok(i.get('context_limit'))} ток · фото: {'да' if i.get('vision') else 'нет'}\n"
                       f"tools: {', '.join(i['agents']['main'])}\n"
                       f"/help - команды · / - подсказки · Esc - стоп · ↑ - правка очереди/история[/]\n")
 
@@ -1814,6 +2340,8 @@ class App:
         "  /stop (Esc)           прервать текущую работу\n"
         "  /edit N, /drop N      вернуть в строку ввода / удалить сообщение из очереди\n"
         "  /clearq               очистить очередь\n"
+        "[bold]Фото[/]\n"
+        "  /image <файл> [вопрос]  показать модели картинку (если модель видит фото; сама модель смотрит файлы и URL инструментом view_image)\n"
         "[bold]Память и проект[/]\n"
         "  /memory               долгая память: заметки аккаунта (на сервере) и проекта; модель читает и пишет их сама\n"
         "  /memory add|edit|del  править заметки (/memory project ... - память проекта)\n"
@@ -1828,14 +2356,42 @@ class App:
         "  /mouse                мышь вкл/выкл (выкл - обычное выделение текста в терминале)\n"
         "[bold]Клавиши[/]\n"
         "  /                     подсказки команд (↑↓ или Tab - выбор, Enter - вставить/выполнить, клик мышью)\n"
-        "  ↑ / ↓                 история; при пустой строке и непустой очереди ↑ достаёт сообщение из очереди на правку\n"
-        "  Alt+Enter, Ctrl+J, «\\»+Enter   новая строка\n"
+        "  ↑                     на пустой строке: правка последнего сообщения очереди; ещё ↑ - предыдущего; "
+        "если очередь пуста - правка сообщения, прерванного стопом (контекст откатывается до него)\n"
+        "  Ctrl+P / Ctrl+N       история прошлых сообщений (↑↓ листают историю, если в client_config.json arrow_history=true)\n"
+        "  t                     пока модель работает: показать/спрятать поле ввода (Ctrl+T прячет). Набранное попадает в очередь и "
+        "уходит модели при ближайшем обращении к ней, не дожидаясь конца хода; в очереди его можно править (↑, клик ⏳N), "
+        "удалить (✕, /drop N, Delete на сообщении, взятом на правку)\n"
+        "  Вставка текста с переносами строк не отправляет сообщение; Alt+Enter, Ctrl+J, «\\»+Enter   новая строка\n"
         "  Esc                   стоп (на вопросе «Allow…?» - отказ)\n"
         "  Ctrl+C                очистить строку / стоп; дважды - выход\n"
         "[bold]Мышь[/]\n"
         "  кнопки в нижней панели (Пауза, Стоп, Да/Нет/Всегда), клик по сообщению в очереди - вернуть на правку, "
         "клик по пункту меню подсказок, клик по тексту - переместить курсор\n"
         "[dim]Любой другой текст - задача для агента.[/]")
+
+    def cmd_image(self, arg):
+        """/image <файл> [вопрос]: сообщение с картинкой встаёт в очередь как обычное."""
+        if not self.info.get("vision"):
+            console.print("[yellow]модель не работает с фото (vision выключен на сервере: config.json → vision)[/]")
+            return
+        m = re.match(r"""^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s*(.*)$""", arg, re.S)
+        if not m:
+            console.print("usage: /image <файл> [вопрос]")
+            return
+        raw = m.group(1) or m.group(2) or m.group(3)
+        path = Path(os.path.expanduser(raw))
+        path = (path if path.is_absolute() else self.ex.root / path).resolve()
+        try:
+            if path.suffix.lower() not in IMAGE_EXT or not path.is_file():
+                raise ToolError(f"не картинка или файла нет: {path}")
+            b64, dims, size = image_to_b64(path.read_bytes(), path.name)
+        except (ToolError, OSError) as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            return
+        text = m.group(4).strip() or "Describe this image."
+        console.print(f"[dim]🖼 {escape(path.name)} ({dims}, {size // 1024} KB)[/]")
+        self.enqueue({"text": text, "images": [b64]})
 
     def show_queue(self):
         q = list(self.ui.queue)
@@ -2038,6 +2594,8 @@ class App:
                 n, ui.queue = len(ui.queue), []
             ui.invalidate()
             console.print(f"[dim]очередь очищена ({n})[/]")
+        elif cmd == "/image":
+            self.cmd_image(arg)
         elif cmd == "/memory":
             self.cmd_memory(arg)
         elif cmd == "/project":
@@ -2056,6 +2614,7 @@ class App:
         """Строка из поля ввода (prompt_toolkit). -> False, если нужно выйти."""
         ui = self.ui
         line = line.strip()
+        edit_item, edit_slot = ui.take_edit()  # правили сообщение из очереди / прерванное: вернуть на то же место
         tok0 = line.split(None, 1)[0] if line else ""
         cmd = resolve_cmd(tok0) if line.startswith("/") else None
         q = ui.pending
@@ -2083,7 +2642,10 @@ class App:
             return True
         if q is not None:
             console.print("[dim]агент ждёт ответ на вопрос (y/n/a или кнопки): сообщение поставлено в очередь[/]")
-        self.enqueue({"text": line})
+        item = {"text": line}
+        if edit_item is not None and edit_item.get("images"):
+            item["images"] = edit_item["images"]
+        self.enqueue(item, edit_slot)
         return True
 
     def repl(self, simple=False):
@@ -2137,7 +2699,9 @@ class App:
             message=ui.prompt_message, completer=SlashCompleter(self), complete_while_typing=True,
             complete_style=CompleteStyle.COLUMN, reserve_space_for_menu=8, history=history,
             key_bindings=build_keys(ui), bottom_toolbar=ui.toolbar, style=PT_STYLE,
-            mouse_support=Condition(lambda: ui.mouse), refresh_interval=0.25, enable_history_search=False)
+            mouse_support=Condition(lambda: ui.mouse), refresh_interval=0.25, enable_history_search=False,
+            auto_suggest=None)  # серых подсказок из прошлых сообщений нет
+        session.default_buffer.on_text_insert += ui.mark_input  # для распознавания вставки (см. Enter в build_keys)
         session.app.ttimeoutlen = 0.1  # чтобы Esc срабатывал без заметной задержки
         ui.session = session
         worker = threading.Thread(target=self.worker, daemon=True)
@@ -2190,6 +2754,7 @@ def main():
     except (ApiError, requests.RequestException) as e:
         sys.exit(f"Cannot connect to {url}: {e}")
     app = App(api, info, Path(a.dir).expanduser().resolve(), a.auto, a.unsafe, Ui())
+    app.ui.arrow_history = bool(cfg.get("arrow_history", False))
     app.ex.searx = os.environ.get("MINICODE_SEARXNG") or cfg.get("searxng_url")  # свой SearXNG - самый надёжный поиск
     try:
         app.repl(simple=a.simple)

@@ -1,3 +1,5 @@
 requests
 rich
 prompt_toolkit
+
+pillow

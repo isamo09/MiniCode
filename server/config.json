@@ -21,8 +21,15 @@
   "dtype": "bfloat16",
   "device_map": "auto",
 
-  "_context": "max_context_tokens = реальный размер окна (для ollama передаётся как num_ctx). Если хватает видеопамяти - 12288 или 16384",
-  "max_context_tokens": 16384,
+  "_context": "max_context_tokens = реальный размер окна (для ollama передаётся как num_ctx). Сейчас 250000 = максимум gemma4-max. Клиент сам сжимает историю заранее (при ~85% окна до ~55%), сервер только страхует. Для такого окна запускайте Ollama с OLLAMA_FLASH_ATTENTION=1 и OLLAMA_KV_CACHE_TYPE=q8_0 (иначе кэш контекста съест видеопамять)",
+  "max_context_tokens": 250000,
   "default_max_new_tokens": 8192,
-  "compact_tools": true
+  "_compact_tools": "false = полные описания инструментов (точнее для модели, в окне 250k места хватает); true = короткие; auto = короткие только если окно меньше 16384",
+  "compact_tools": false,
+
+  "_vision": "работа с фото: auto = по возможностям модели в Ollama (backend=ollama), true/false - задать вручную (для backend=openai автоопределения нет). Если включено, модель получает инструмент view_image, а вы - команду /image",
+  "vision": "auto",
+  "_images": "max_images = сколько последних картинок держать в контексте; image_tokens = оценка стоимости одной картинки в токенах (консервативная, подправьте под свою модель)",
+  "max_images": 4,
+  "image_tokens": 1100
 }

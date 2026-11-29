@@ -1,18 +1,19 @@
 {
   "clients": [
     {
-      "name": "alice",
-      "api_key": "sk-local-alice-CHANGE-ME-1234567890",
+      "name": "user",
+      "api_key": "sk-local-user-CHANGE-ME-1234567890",
       "enabled": true,
       "limits": {
-        "requests_per_minute": 30,
-        "tokens_per_day": 1000000,
-        "max_new_tokens": 4096,
-        "max_concurrent": 2
+        "requests_per_minute": 50,
+        "tokens_per_day": 100000000,
+        "max_new_tokens": 17000,
+        "max_concurrent": 5
       },
       "settings": {
         "allowed_tools": [
           "read_file",
+          "view_image",
           "write_file",
           "append_file",
           "edit_file",
@@ -52,6 +53,7 @@
       "settings": {
         "allowed_tools": [
           "read_file",
+          "view_image",
           "list_dir",
           "glob",
           "search"

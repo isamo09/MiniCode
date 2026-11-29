@@ -16,6 +16,7 @@ import datetime
 import hmac
 import json
 import os
+import queue
 import re
 import socket
 import threading
@@ -26,6 +27,7 @@ from typing import Optional
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 BASE = Path(__file__).resolve().parent
@@ -44,6 +46,14 @@ TOOLS = {
             "path": ("File path relative to the working directory.", True),
             "offset": ("First line to read (1-based). Default 1.", False),
             "limit": ("Max number of lines. Default 2000.", False),
+        },
+    },
+    "view_image": {
+        "desc": "Look at an image (png, jpg, webp, gif, bmp): a file in the working directory or an http(s) URL. "
+                "The picture is shown to you in the next message. Use it for screenshots, photos, diagrams, "
+                "UI mockups and any task where you must actually SEE something.",
+        "args": {
+            "path": ("Image file path relative to the working directory, or an http(s) URL.", True),
         },
     },
     "write_file": {
@@ -150,14 +160,18 @@ TOOLS = {
         "args": {"id": ("Background command id.", True)},
     },
     "web_fetch": {
-        "desc": "Download a web page and return its text (HTML is converted to plain text).",
+        "desc": "Open a web page (a search result, a link from another page, a URL the user gave) and return "
+                "its text. Shows the final URL, the page title and which part of the text you got.",
         "args": {
             "url": ("http(s) URL.", True),
-            "max_chars": ("Max characters to return. Default 6000, max 20000.", False),
+            "max_chars": ("Max characters to return. Default 6000, max 40000.", False),
+            "offset": ("Start position in the page text, to read further when the reply says 'more'. Default 0.", False),
+            "links": ("true = also list the page's links (text + URL) so you can open the next page.", False),
         },
     },
     "web_search": {
-        "desc": "Search the web. Returns titles, URLs and snippets.",
+        "desc": "Search the web (Google-like). Returns numbered results: title, URL, snippet. "
+                "Snippets are only hints: open the best results with web_fetch to read them.",
         "args": {
             "query": ("Search query.", True),
             "max_results": ("Default 5, max 10.", False),
@@ -217,6 +231,8 @@ AGENTS = {
             "Guidelines:\n"
             "- Work step by step: look at the project first, then act.\n"
             "- To find things use glob (by file/folder name) and search (inside files; where=all searches names and contents).\n"
+            "- Images: view_image shows you an image file or URL (screenshot, photo, diagram); the picture arrives "
+            "in the next message. Describe only what you really see.\n"
             "- Always read a file before editing it. Prefer edit_file / multi_edit for changes, write_file for new files.\n"
             "- After changes, verify them when possible (run the code or tests with run_command).\n"
             "- For tasks with 3+ steps keep a task list with todo_write and update it as you progress.\n"
@@ -226,8 +242,14 @@ AGENTS = {
             "- Long-term memory: the notes shown below under 'Long-term memory' are already known to you. "
             "Save durable facts with memory_save (what the user asks you to remember, preferences, project decisions); "
             "use memory_read to look up more; fix wrong notes instead of duplicating them.\n"
-            "- web_search is unreliable. For weather use web_fetch on https://wttr.in/<city>?format=3 "
-            "(English city name); otherwise web_fetch a known URL.\n"
+            "- Web: for anything current or unknown to you (news, versions, docs, prices, error messages) call "
+            "web_search with a short specific query (English often works better; add the year or a site name), then "
+            "open the 1-3 most relevant results with web_fetch and read the page itself, not just the snippet. "
+            "Use links=true to follow a link to a better page and offset to continue a long page. Check important "
+            "facts on a second source, and name the URLs you relied on. If nothing useful is found, say so; "
+            "never invent URLs or facts: fetch only URLs from search results, from the user, or from page links.\n"
+            "- If web_search fails, web_fetch a known source directly (documentation site, Wikipedia, "
+            "https://wttr.in/<city>?format=3 for weather with an English city name).\n"
             "- Never put more than ~80 lines into one tool call: write long files in parts "
             "(write_file for the first part, then append_file for the rest).\n"
             "- If a tool result is an error, read it, fix the call and continue. Never give up after an error "
@@ -256,7 +278,7 @@ AGENTS = {
         ),
     },
     "explorer": {
-        "tools": ["read_file", "list_dir", "glob", "search", "web_fetch", "web_search"],
+        "tools": ["read_file", "view_image", "list_dir", "glob", "search", "web_fetch", "web_search"],
         "prompt": (
             "You are the Explorer helper agent. You receive one question about the code base (or the web). "
             "Investigate with the read-only tools and answer concisely with file paths and line numbers. "
@@ -297,8 +319,36 @@ DEFAULT_SETTINGS = {"allowed_tools": list(TOOLS), "allow_subagents": True,
 
 # --------------------------------------------------------------------------- #
 # Модельные бэкенды
+#
+# Каждый бэкенд умеет stream(messages, max_new_tokens, temperature, ctl): генератор событий
+#   {"t": "tok", "n": токенов_пока, "el": секунд_с_первого_токена}   - ход генерации
+#   {"t": "done", "text", "p_tok", "c_tok", "truncated", "gen_s", "prompt_s"}  - итог
+# ctl (StreamCtl) позволяет оборвать генерацию снаружи: закрывается соединение с движком,
+# и Ollama прекращает считать (раньше сервер дорабатывал отменённый ответ до конца).
 # --------------------------------------------------------------------------- #
+class StreamCtl:
+    def __init__(self):
+        self.stop = threading.Event()
+        self.resp = None
+
+    def abort(self):
+        self.stop.set()
+        r = self.resp
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+
+def truthy_cfg(v):
+    return v is True or str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
 class TransformersBackend:
+    vision = False  # изображения через transformers здесь не поддерживаются
+    image_tokens = 0
+
     def __init__(self, cfg):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -324,6 +374,9 @@ class TransformersBackend:
     def count(self, messages):
         return len(self.tok(self._render(messages), add_special_tokens=False)["input_ids"])
 
+    def count_one(self, m):
+        return len(self.tok(str(m["content"]), add_special_tokens=False)["input_ids"]) + 8
+
     def generate(self, messages, max_new_tokens, temperature):
         inputs = self.tok(self._render(messages), add_special_tokens=False,
                           return_tensors="pt").to(self.model.device)
@@ -339,45 +392,76 @@ class TransformersBackend:
         truncated = len(new) >= max_new_tokens and not text.rstrip().endswith("</tool_call>")
         return text, int(inputs["input_ids"].shape[1]), int(len(new)), truncated
 
+    def stream(self, messages, max_new_tokens, temperature, ctl):
+        # без живого счётчика: transformers генерирует одним куском
+        t0 = time.time()
+        text, p, c, truncated = self.generate(messages, max_new_tokens, temperature)
+        yield {"t": "done", "text": text, "p_tok": p, "c_tok": c, "truncated": truncated,
+               "gen_s": time.time() - t0, "prompt_s": 0.0}
+
 
 class CountMixin:
     """Оценка токенов по символам; коэффициент подстраивается под реальные prompt_tokens бэкенда.
-    Раньше считалось chars/3 - для русского текста и кода это занижало размер, и контекст переполнялся."""
+    Раньше считалось chars/3 - для русского текста и кода это занижало размер, и контекст переполнялся.
+    Картинки считаются отдельно: image_tokens на штуку (консервативная оценка, config: image_tokens)."""
     cpt = 2.5  # символов на токен (консервативно)
     ctx = 8192
+    image_tokens = 1100
+    vision = False
 
     @staticmethod
     def _chars(messages):
         return sum(len(m["content"]) + 8 for m in messages)
 
+    @staticmethod
+    def _imgs(messages):
+        return sum(len(m.get("images") or ()) for m in messages)
+
     def count(self, messages):
-        return int(self._chars(messages) / self.cpt) + 1
+        return int(self._chars(messages) / self.cpt) + self._imgs(messages) * self.image_tokens + 1
+
+    def count_one(self, m):
+        return int((len(m["content"]) + 8) / self.cpt) + len(m.get("images") or ()) * self.image_tokens
 
     def calibrate(self, messages, prompt_tokens):
-        # если промпт упёрся в потолок контекста, бэкенд мог его обрезать - такому числу верить нельзя
-        if prompt_tokens > 200 and prompt_tokens < self.ctx * 0.93:
-            obs = self._chars(messages) / prompt_tokens
-            self.cpt = max(1.2, min(3.2, 0.7 * self.cpt + 0.3 * obs))
+        # если промпт упёрся в потолок контекста, бэкенд мог его обрезать - такому числу верить нельзя;
+        # если он сильно меньше оценки - скорее всего часть промпта взята из кэша (посчитаны только новые токены)
+        text_tokens = prompt_tokens - self._imgs(messages) * self.image_tokens
+        if text_tokens < 200 or prompt_tokens >= self.ctx * 0.93:
+            return
+        if prompt_tokens < 0.55 * self.count(messages):
+            return
+        obs = self._chars(messages) / text_tokens
+        self.cpt = max(1.2, min(3.2, 0.7 * self.cpt + 0.3 * obs))
 
 
-def post_with_retry(requests, url, headers, body, tries=3):
-    """Временные сбои бэкенда (перезапуск Ollama, 5xx) не должны ронять ход агента."""
+def open_stream(requests, url, headers, body, ctl, tries=3):
+    """POST со стримингом. Временные сбои бэкенда (перезапуск Ollama, 5xx) не должны ронять ход агента."""
     last = None
     for attempt in range(tries):
+        if ctl.stop.is_set():
+            raise RuntimeError("aborted")
         try:
-            r = requests.post(url, headers=headers, timeout=(10, 900), json=body)
+            # read-таймаут большой: при контексте в сотни тысяч токенов первый токен приходит не сразу
+            r = requests.post(url, headers=headers, json=body, stream=True, timeout=(10, 1800))
+            ctl.resp = r
             if r.status_code >= 500:
-                raise RuntimeError(f"backend HTTP {r.status_code}: {r.text[:200]}")
+                msg = r.text[:200]
+                r.close()
+                raise RuntimeError(f"backend HTTP {r.status_code}: {msg}")
             return r
         except (requests.ConnectionError, requests.Timeout, RuntimeError) as e:
             last = e
+            if ctl.stop.is_set():
+                raise RuntimeError("aborted")
             time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"model backend unavailable: {last}")
 
 
 class OllamaBackend(CountMixin):
     """Родной API Ollama (/api/chat). В отличие от OpenAI-совместимого эндпоинта позволяет задать
-    num_ctx (иначе Ollama молча берёт 4096 и обрезает промпт) и отключить «размышления» модели."""
+    num_ctx (иначе Ollama молча берёт 4096 и обрезает промпт), отключить «размышления» модели
+    и передавать картинки (поле images)."""
 
     def __init__(self, cfg):
         import requests
@@ -387,27 +471,93 @@ class OllamaBackend(CountMixin):
         self.ctx = int(cfg.get("max_context_tokens", 8192))
         self.think = bool(cfg.get("think", False))
         self.keep_alive = cfg.get("ollama_keep_alive")
+        self.options = dict(cfg.get("ollama_options") or {})  # например {"num_batch": 512}
+        self.image_tokens = int(cfg.get("image_tokens", 1100))
         print(f"[model] using Ollama {self.url} model={self.name} num_ctx={self.ctx} think={self.think}")
+        show = self._show()
+        want = cfg.get("vision", "auto")
+        if str(want).lower() == "auto":
+            self.vision = "vision" in (show.get("capabilities") or [])
+            how = "определено по возможностям модели в Ollama" if show else "Ollama не ответила на /api/show - выключено"
+        else:
+            self.vision = truthy_cfg(want)
+            how = "задано в config.json"
+        print(f"[model] vision (работа с фото): {'ВКЛ' if self.vision else 'выкл'} ({how})")
+        lens = [v for k, v in (show.get("model_info") or {}).items()
+                if k.endswith(".context_length") and isinstance(v, int)]
+        if lens:
+            note = "" if self.ctx <= max(lens) else "  <-- больше, чем заявлено у модели: проверьте"
+            print(f"[model] контекст модели по карточке: {max(lens)}, num_ctx в запросах: {self.ctx}{note}")
 
-    def generate(self, messages, max_new_tokens, temperature):
-        body = {"model": self.name, "messages": messages, "stream": False, "think": self.think,
-                "options": {"num_ctx": self.ctx, "num_predict": max_new_tokens,
+    def _show(self):
+        try:
+            r = self.requests.post(f"{self.url}/api/show", json={"model": self.name}, timeout=10)
+            return r.json() if r.status_code == 200 else {}
+        except Exception:
+            return {}
+
+    def stream(self, messages, max_new, temperature, ctl):
+        body = {"model": self.name, "messages": messages, "stream": True, "think": self.think,
+                "options": {**self.options, "num_ctx": self.ctx, "num_predict": max_new,
                             "temperature": temperature, "stop": ["</tool_call>"]}}
         if self.keep_alive:
             body["keep_alive"] = self.keep_alive
-        r = post_with_retry(self.requests, f"{self.url}/api/chat", {}, body)
+        url = f"{self.url}/api/chat"
+        r = open_stream(self.requests, url, {}, body, ctl)
         if r.status_code == 400 and "think" in r.text.lower():  # модель не умеет think - повторяем без поля
+            r.close()
             body.pop("think")
             self.think = None
-            r = post_with_retry(self.requests, f"{self.url}/api/chat", {}, body)
-        r.raise_for_status()
-        d = r.json()
-        text = (d.get("message") or {}).get("content") or ""
-        p_tok, c_tok = d.get("prompt_eval_count", 0), d.get("eval_count", len(text) // 3)
+            r = open_stream(self.requests, url, {}, body, ctl)
+        if r.status_code != 200:
+            msg = r.text[:300]
+            r.close()
+            raise RuntimeError(f"Ollama HTTP {r.status_code}: {msg}")
+        parts, n, t_first, last, final = [], 0, None, 0.0, {}
+        try:
+            for line in r.iter_lines():
+                if ctl.stop.is_set():
+                    break
+                if not line:
+                    continue
+                d = json.loads(line)
+                if d.get("error"):
+                    raise RuntimeError(str(d["error"]))
+                msg = d.get("message") or {}
+                piece = msg.get("content") or ""
+                if piece:
+                    parts.append(piece)
+                if piece or msg.get("thinking"):  # «размышления» тоже токены: счётчик должен идти
+                    n += 1
+                    if t_first is None:
+                        t_first = time.time()
+                if d.get("done"):
+                    final = d
+                    break
+                now = time.time()
+                if t_first is not None and now - last >= 0.2:
+                    last = now
+                    yield {"t": "tok", "n": n, "el": now - t_first}
+        except Exception:
+            if ctl.stop.is_set():
+                return  # соединение закрыто нами намеренно
+            raise
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+        if ctl.stop.is_set() and not final:
+            return
+        text = "".join(parts)
+        p_tok = final.get("prompt_eval_count", 0)
+        c_tok = final.get("eval_count", n or len(text) // 3)
         if p_tok >= self.ctx - 16:
             print(f"[warn] prompt used {p_tok} of num_ctx={self.ctx}: the history is being cut, raise max_context_tokens")
-        self.calibrate(messages, p_tok)
-        return text, p_tok, c_tok, d.get("done_reason") == "length"
+        gen_s = (final.get("eval_duration") or 0) / 1e9 or ((time.time() - t_first) if t_first else 0.0)
+        yield {"t": "done", "text": text, "p_tok": p_tok, "c_tok": c_tok,
+               "truncated": final.get("done_reason") == "length",
+               "gen_s": gen_s, "prompt_s": (final.get("prompt_eval_duration") or 0) / 1e9}
 
 
 class OpenAIBackend(CountMixin):
@@ -421,21 +571,80 @@ class OpenAIBackend(CountMixin):
         self.key = cfg.get("openai_api_key", "")
         self.ctx = int(cfg.get("max_context_tokens", 8192))
         self.extra = cfg.get("openai_extra") or {}  # например {"reasoning_effort": "none"}
-        print(f"[model] using OpenAI-compatible backend {self.url} model={self.name}")
+        self.image_tokens = int(cfg.get("image_tokens", 1100))
+        self.vision = truthy_cfg(cfg.get("vision", False))  # здесь автоопределения нет: включите вручную
+        print(f"[model] using OpenAI-compatible backend {self.url} model={self.name} vision={self.vision}")
 
-    def generate(self, messages, max_new_tokens, temperature):
+    @staticmethod
+    def _wire(messages):
+        out = []
+        for m in messages:
+            imgs = m.get("images")
+            if imgs:
+                parts = [{"type": "text", "text": m["content"]}] + [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}} for b in imgs]
+                out.append({"role": m["role"], "content": parts})
+            else:
+                out.append({"role": m["role"], "content": m["content"]})
+        return out
+
+    def stream(self, messages, max_new, temperature, ctl):
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
-        body = {"model": self.name, "messages": messages, "max_tokens": max_new_tokens,
-                "temperature": temperature, "stop": ["</tool_call>"], **self.extra}
-        r = post_with_retry(self.requests, f"{self.url}/chat/completions", headers, body)
-        r.raise_for_status()
-        d = r.json()
-        u = d.get("usage") or {}
-        choice = d["choices"][0]
-        text = (choice.get("message") or {}).get("content") or ""
-        p_tok = u.get("prompt_tokens", 0)
-        self.calibrate(messages, p_tok)
-        return text, p_tok, u.get("completion_tokens", len(text) // 3), choice.get("finish_reason") == "length"
+        body = {"model": self.name, "messages": self._wire(messages), "max_tokens": max_new,
+                "temperature": temperature, "stop": ["</tool_call>"], "stream": True,
+                "stream_options": {"include_usage": True}, **self.extra}
+        url = f"{self.url}/chat/completions"
+        r = open_stream(self.requests, url, headers, body, ctl)
+        if r.status_code == 400 and "stream_options" in r.text:  # сервер не знает stream_options
+            r.close()
+            body.pop("stream_options")
+            r = open_stream(self.requests, url, headers, body, ctl)
+        if r.status_code != 200:
+            msg = r.text[:300]
+            r.close()
+            raise RuntimeError(f"backend HTTP {r.status_code}: {msg}")
+        parts, n, t_first, last, usage, finish = [], 0, None, 0.0, {}, None
+        try:
+            for raw in r.iter_lines():
+                if ctl.stop.is_set():
+                    break
+                line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else str(raw).strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                d = json.loads(payload)
+                usage = d.get("usage") or usage
+                ch = (d.get("choices") or [None])[0]
+                if ch:
+                    piece = (ch.get("delta") or {}).get("content") or ""
+                    if piece:
+                        parts.append(piece)
+                        n += 1
+                        if t_first is None:
+                            t_first = time.time()
+                    finish = ch.get("finish_reason") or finish
+                now = time.time()
+                if t_first is not None and now - last >= 0.2:
+                    last = now
+                    yield {"t": "tok", "n": n, "el": now - t_first}
+        except Exception:
+            if ctl.stop.is_set():
+                return
+            raise
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+        if ctl.stop.is_set():
+            return
+        text = "".join(parts)
+        p_tok = usage.get("prompt_tokens", 0)
+        c_tok = usage.get("completion_tokens", n or len(text) // 3)
+        yield {"t": "done", "text": text, "p_tok": p_tok, "c_tok": c_tok, "truncated": finish == "length",
+               "gen_s": (time.time() - t_first) if t_first else 0.0, "prompt_s": 0.0}
 
 
 # --------------------------------------------------------------------------- #
@@ -615,6 +824,11 @@ def effective_tools(agent, settings):
         allowed.add("append_file")  # старые clients.json не знают про append_file
     mem = {"memory_read", "memory_save", "memory_delete"}
     allowed = (allowed | mem) if settings.get("memory", True) else (allowed - mem)
+    # view_image: только если модель умеет видеть картинки; кто может читать файлы, тому можно и смотреть картинки
+    if getattr(backend, "vision", False) and "read_file" in allowed:
+        allowed.add("view_image")
+    else:
+        allowed.discard("view_image")
     tools = [t for t in AGENTS[agent]["tools"] if t in allowed]
     if "spawn_agent" in tools and (agent != "main" or not settings["allow_subagents"]):
         tools.remove("spawn_agent")
@@ -626,8 +840,14 @@ def first_sentences(text, n=3, cap=330):
 
 
 def build_system_prompt(agent, tools, env, memory=""):
-    compact = CFG.get("compact_tools", True)  # короче описания = больше места под историю в маленьком контексте
+    compact = CFG.get("compact_tools", "auto")  # короче описания = больше места под историю в маленьком контексте
+    if compact == "auto":
+        compact = int(CFG.get("max_context_tokens", 8192)) < 16384  # в большом окне полные описания точнее
     head = AGENTS[agent]["prompt"]
+    if "view_image" not in tools:
+        head = "\n".join(l for l in head.split("\n") if not l.startswith("- Images:"))
+    if "web_search" not in tools and "web_fetch" not in tools:
+        head = "\n".join(l for l in head.split("\n") if not l.startswith(("- Web:", "- If web_search fails")))
     if "memory_save" not in tools:  # память отключена - не тратим токены на упоминания о ней
         head = "\n".join(l for l in head.split("\n") if not l.startswith("- Long-term memory"))
     out = [head, "", TOOL_PROTOCOL, "## Available tools (* = required argument)"]
@@ -708,11 +928,23 @@ def parse_output(text, tools, truncated=False):
     return raw, visible, [{"name": name, "arguments": args}], None
 
 
-def to_model_messages(system, messages):
-    """tool-результаты -> user-сообщения, склейка подряд идущих одинаковых ролей."""
+def to_model_messages(system, messages, vision=False, max_images=4):
+    """tool-результаты -> user-сообщения, склейка подряд идущих одинаковых ролей.
+    Картинки (поле images) остаются только у последних max_images сообщений, а без vision снимаются все:
+    каждая картинка стоит сотни-тысячи токенов контекста."""
     out = [{"role": "system", "content": system}]
+    total = sum(len(m.get("images") or ()) for m in messages)
+    skip = max(0, total - max_images) if vision else total
     for m in messages:
         role, content = m["role"], str(m["content"])
+        imgs = list(m.get("images") or ())
+        if imgs:
+            drop = min(skip, len(imgs))
+            skip -= drop
+            imgs = imgs[drop:]
+            if drop:
+                content += f"\n[{drop} image(s) not shown: " + ("the model cannot see images]" if not vision
+                                                                  else "removed from context to save space]")
         if role == "tool":
             role = "user"
             content = f'<tool_result name="{m.get("name", "tool")}">\n{content}\n</tool_result>'
@@ -720,20 +952,31 @@ def to_model_messages(system, messages):
             continue
         if len(out) > 1 and out[-1]["role"] == role:
             out[-1]["content"] += "\n\n" + content
+            if imgs:
+                out[-1].setdefault("images", []).extend(imgs)
         else:
-            out.append({"role": role, "content": content})
+            msg = {"role": role, "content": content}
+            if imgs:
+                msg["images"] = imgs
+            out.append(msg)
     if len(out) == 1 or out[1]["role"] != "user":
         out.insert(1, {"role": "user", "content": "(start)"})
     return out
 
 
 def fit_context(backend, msgs, budget):
-    """Выкидывает самые старые пары assistant/user (кроме первого user-сообщения с задачей)."""
-    while len(msgs) > 4 and backend.count(msgs) > budget:
-        del msgs[2:4]
+    """Страховка на сервере: выкидывает самые старые пары assistant/user (кроме системного промпта и первого
+    user-сообщения с задачей). Оценки считаются один раз по сообщению, а не заново для всего списка
+    (при окне в сотни тысяч токенов прежний пересчёт на каждом шаге был заметно медленным).
+    Основное сжатие истории делает клиент (он режет контекст заранее и надолго, чтобы не ломать кэш префикса)."""
+    est = [backend.count_one(m) for m in msgs]
+    total = sum(est)
+    while len(msgs) > 4 and total > budget:
+        total -= est[2] + est[3]
+        del msgs[2:4], est[2:4]
     # одно гигантское сообщение (например вывод команды): режем самое длинное из середины
     for _ in range(8):
-        if backend.count(msgs) <= budget:
+        if total <= budget:
             break
         i = max(range(1, len(msgs)), key=lambda k: len(msgs[k]["content"]), default=None)
         if i is None or len(msgs[i]["content"]) < 1200:
@@ -741,6 +984,8 @@ def fit_context(backend, msgs, budget):
         c = msgs[i]["content"]
         keep = len(c) // 2
         msgs[i] = {**msgs[i], "content": c[:keep * 2 // 3] + "\n... [cut to fit context] ...\n" + c[-(keep // 3):]}
+        total += backend.count_one(msgs[i]) - est[i]
+        est[i] = backend.count_one(msgs[i])
     return msgs
 
 
@@ -816,45 +1061,147 @@ def info(authorization: str = Header(None)):
     status = usage.snapshot(c["name"])
     return {"client": c["name"], "model": backend.name, "limits": lim, "settings": st,
             "memory": bool(st.get("memory", True)), "context_limit": CFG.get("max_context_tokens", 8192),
+            "vision": bool(getattr(backend, "vision", False)), "max_images": int(CFG.get("max_images", 4)),
+            "streaming": True,
             "status": status,
             "usage_today": {"tokens": status["tokens_today"], "requests": status["requests_today"]},
             "agents": {a: effective_tools(a, st) for a in AGENTS},
             "tools": {t: TOOLS[t]["desc"] for t in TOOLS}}
 
 
-@app.post("/v1/chat")
-def chat(req: ChatReq, authorization: str = Header(None)):
+def _ndjson(ev):
+    return json.dumps(ev, ensure_ascii=False) + "\n"
+
+
+def chat_events(req, c, lim, st):
+    """Генератор событий одного запроса к модели (usage.acquire уже сделан снаружи, release - здесь).
+    События: accepted, start, gen_start, tok, ping (раз в секунду, чтобы клиент видел, что сервер жив,
+    а мы замечали, что клиент ушёл), done, error. Если клиент отключился (Esc, /now), генератор закрывают,
+    и генерация модели обрывается."""
+    name = c["name"]
+    tokens, est_prompt, n_seen = 0, 0, 0
+    ctl = StreamCtl()
+    try:
+        yield {"t": "accepted"}
+        tools = effective_tools(req.agent, st)
+        mem_text = memory.render(name) if req.agent == "main" and st.get("memory", True) else ""
+        vision = bool(getattr(backend, "vision", False))
+        msgs = to_model_messages(build_system_prompt(req.agent, tools, req.env, mem_text), req.messages,
+                                 vision, int(CFG.get("max_images", 4)))
+        ctx = int(CFG.get("max_context_tokens", 8192))
+        max_new = min(req.max_new_tokens or CFG.get("default_max_new_tokens", 1024), lim["max_new_tokens"])
+        budget = ctx - max_new - int(ctx * 0.03)  # 3% запаса на погрешность оценки токенов
+        msgs = fit_context(backend, msgs, budget)
+        est_prompt = backend.count(msgs)
+        events: "queue.Queue" = queue.Queue()
+        temp = float(st["temperature"])
+
+        def worker():
+            try:
+                with model_lock:  # модель одна: запросы идут по очереди
+                    if ctl.stop.is_set():
+                        return
+                    events.put({"t": "gen_start"})
+                    for ev in backend.stream(msgs, max_new, temp, ctl):
+                        events.put(ev)
+            except Exception as e:
+                if not ctl.stop.is_set():
+                    events.put({"t": "error", "detail": f"{type(e).__name__}: {e}"})
+            finally:
+                events.put(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+        yield {"t": "start", "model": backend.name, "prompt_est": est_prompt, "context_limit": ctx}
+        t0, final = time.time(), None
+        while True:
+            try:
+                ev = events.get(timeout=1.0)
+            except queue.Empty:
+                yield {"t": "ping"}
+                continue
+            if ev is None:
+                break
+            if ev["t"] == "tok":
+                n_seen = ev["n"]
+                yield ev
+            elif ev["t"] == "gen_start":
+                yield ev
+            elif ev["t"] == "error":
+                raise RuntimeError(ev["detail"])
+            elif ev["t"] == "done":
+                final = ev
+        if final is None:
+            raise RuntimeError("the model returned nothing")
+        p_tok, c_tok, gen_s = final["p_tok"], final["c_tok"], float(final.get("gen_s") or 0.0)
+        tokens = p_tok + c_tok
+        raw, visible, calls, err = parse_output(final["text"], tools, final["truncated"])
+        with usage.lock:
+            today = usage.today(name)["tokens"] + tokens
+        tps = c_tok / gen_s if gen_s > 0.05 else 0.0
+        # Ollama при совпадении префикса с кэшем может считать в prompt_eval_count только НОВЫЕ токены:
+        # тогда заполненность контекста берём из оценки, а не из этого заниженного числа
+        ctx_used = p_tok if p_tok >= 0.55 * est_prompt else est_prompt
+        print(f"[{name}/{req.agent}] {p_tok}+{c_tok} tok, {time.time() - t0:.1f}s, {tps:.1f} tok/s, ctx~{ctx_used}/{ctx}, "
+              f"call={calls[0]['name'] if calls else '-'}{' ERR' if err else ''}{' TRUNC' if final['truncated'] else ''}")
+        yield {"t": "done", "text": raw, "content": visible, "tool_calls": calls, "error": err,
+               "truncated": final["truncated"],
+               "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok,
+                         "tokens_today": today, "tokens_per_day": lim["tokens_per_day"],
+                         "context_limit": ctx, "ctx_used": ctx_used, "cpt": round(getattr(backend, "cpt", 2.5), 3),
+                         "gen_tokens": c_tok, "gen_seconds": round(gen_s, 2), "tokens_per_second": round(tps, 1),
+                         "prompt_seconds": round(float(final.get("prompt_s") or 0.0), 2), "model": backend.name}}
+    except GeneratorExit:
+        tokens = est_prompt + n_seen  # клиент ушёл: учитываем то, что успели посчитать
+        raise
+    except Exception as e:
+        yield {"t": "error", "status": 500, "detail": f"Generation failed: {e}"}
+    finally:
+        ctl.abort()  # если модель ещё считает (клиент отключился) - прекратить; иначе ничего не делает
+        usage.release(name, tokens)
+
+
+@app.post("/v1/chat/stream")
+def chat_stream(req: ChatReq, authorization: str = Header(None)):
+    """Тот же запрос, что /v1/chat, но ответ идёт построчным JSON (NDJSON): прогресс генерации и итог."""
     c, lim, st = authenticate(authorization)
     if req.agent not in AGENTS:
         raise HTTPException(400, f"Unknown agent '{req.agent}'")
-    name = c["name"]
-    usage.acquire(name, lim)
-    tokens = 0
+    usage.acquire(c["name"], lim)
+    gen = chat_events(req, c, lim, st)
+    first = next(gen)  # «заводим» генератор: с этого момента его finally гарантированно освободит лимит
+
+    def body():
+        try:
+            yield _ndjson(first)
+            for ev in gen:
+                yield _ndjson(ev)
+        finally:
+            gen.close()
+
+    return StreamingResponse(body(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/v1/chat")
+def chat(req: ChatReq, authorization: str = Header(None)):
+    """Совместимость со старыми клиентами: без стриминга, один JSON в конце."""
+    c, lim, st = authenticate(authorization)
+    if req.agent not in AGENTS:
+        raise HTTPException(400, f"Unknown agent '{req.agent}'")
+    usage.acquire(c["name"], lim)
+    gen = chat_events(req, c, lim, st)
+    result = None
     try:
-        tools = effective_tools(req.agent, st)
-        mem_text = memory.render(name) if req.agent == "main" and st.get("memory", True) else ""
-        msgs = to_model_messages(build_system_prompt(req.agent, tools, req.env, mem_text), req.messages)
-        max_new = min(req.max_new_tokens or CFG.get("default_max_new_tokens", 1024), lim["max_new_tokens"])
-        msgs = fit_context(backend, msgs, CFG.get("max_context_tokens", 8192) - max_new)
-        t0 = time.time()
-        with model_lock:
-            text, p_tok, c_tok, truncated = backend.generate(msgs, max_new, float(st["temperature"]))
-        tokens = p_tok + c_tok
-        raw, visible, calls, err = parse_output(text, tools, truncated)
-        with usage.lock:
-            today = usage.today(name)["tokens"] + tokens
-        print(f"[{name}/{req.agent}] {p_tok}+{c_tok} tok, {time.time() - t0:.1f}s, "
-              f"call={calls[0]['name'] if calls else '-'}{' ERR' if err else ''}{' TRUNC' if truncated else ''}")
-        return {"text": raw, "content": visible, "tool_calls": calls, "error": err, "truncated": truncated,
-                "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok,
-                          "tokens_today": today, "tokens_per_day": lim["tokens_per_day"],
-                          "context_limit": CFG.get("max_context_tokens", 8192)}}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(500, f"Generation failed: {e}")
+        for ev in gen:
+            if ev["t"] == "error":
+                raise HTTPException(ev.get("status", 500), ev["detail"])
+            if ev["t"] == "done":
+                result = ev
     finally:
-        usage.release(name, tokens)
+        gen.close()
+    if result is None:
+        raise HTTPException(500, "Generation failed")
+    return {k: v for k, v in result.items() if k != "t"}
 
 
 def lan_ip():
