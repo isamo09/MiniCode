@@ -7,7 +7,7 @@
 
   "_ollama": "поля для backend=ollama",
   "ollama_url": "http://localhost:11434",
-  "ollama_model": "gemma4:e4b",
+  "ollama_model": "gemma4-max",
   "think": false,
   "ollama_keep_alive": "30m",
 
@@ -22,7 +22,7 @@
   "device_map": "auto",
 
   "_context": "max_context_tokens = реальный размер окна (для ollama передаётся как num_ctx). Если хватает видеопамяти - 12288 или 16384",
-  "max_context_tokens": 8192,
-  "default_max_new_tokens": 3072,
+  "max_context_tokens": 16384,
+  "default_max_new_tokens": 8192,
   "compact_tools": true
 }
