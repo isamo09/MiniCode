@@ -1,35 +1,35 @@
 {
   "host": "0.0.0.0",
   "port": 3395,
-
   "_backend": "ollama = родной API Ollama (рекомендуется: задаёт num_ctx); openai = любой /v1/chat/completions (llama.cpp, vLLM; для Ollama контекст так не задать); transformers = модель грузится в этот процесс",
   "backend": "ollama",
-
-  "_ollama": "поля для backend=ollama",
+  "_ollama": "поля для backend=ollama gemma4-max",
   "ollama_url": "http://localhost:11434",
-  "ollama_model": "gemma4-max",
+  "ollama_model": "gemma4:e4b",
   "think": false,
   "ollama_keep_alive": "30m",
-
   "_openai": "поля для backend=openai",
   "openai_base_url": "http://localhost:11434/v1",
   "openai_model": "gemma4:e4b",
   "openai_api_key": "",
-
   "_transformers": "поля для backend=transformers",
   "model_id": "google/gemma-4-E4B-it",
   "dtype": "bfloat16",
   "device_map": "auto",
-
   "_context": "max_context_tokens = реальный размер окна (для ollama передаётся как num_ctx). Сейчас 250000 = максимум gemma4-max. Клиент сам сжимает историю заранее (при ~85% окна до ~55%), сервер только страхует. Для такого окна запускайте Ollama с OLLAMA_FLASH_ATTENTION=1 и OLLAMA_KV_CACHE_TYPE=q8_0 (иначе кэш контекста съест видеопамять)",
-  "max_context_tokens": 250000,
-  "default_max_new_tokens": 8192,
+  "max_context_tokens": 1000000,
+  "default_max_new_tokens": 18192,
   "_compact_tools": "false = полные описания инструментов (точнее для модели, в окне 250k места хватает); true = короткие; auto = короткие только если окно меньше 16384",
   "compact_tools": false,
-
   "_vision": "работа с фото: auto = по возможностям модели в Ollama (backend=ollama), true/false - задать вручную (для backend=openai автоопределения нет). Если включено, модель получает инструмент view_image, а вы - команду /image",
   "vision": "auto",
   "_images": "max_images = сколько последних картинок держать в контексте; image_tokens = оценка стоимости одной картинки в токенах (консервативная, подправьте под свою модель)",
-  "max_images": 4,
-  "image_tokens": 1100
+  "max_images": 100,
+  "image_tokens": 11000,
+  "_audio": "звук: audio=true только для backend=openai (llama.cpp/vLLM принимают input_audio). У Ollama звук через API не идёт: речь распознаётся на клиенте (pip install faster-whisper), модель размер whisper_model: tiny/base/small/medium/large-v3. max_audios = сколько последних клипов держать в контексте, max_audio_seconds = длина клипа, audio_tokens_per_s = оценка токенов на секунду звука",
+  "audio": false,
+  "max_audios": 2,
+  "max_audio_seconds": 120,
+  "audio_tokens_per_s": 25,
+  "whisper_model": "small"
 }

@@ -14,6 +14,7 @@ MiniCode client - консольный интерфейс (аналог Claude C
 import argparse
 import base64
 import contextlib
+import gzip
 import difflib
 import fnmatch
 import html
@@ -51,6 +52,8 @@ try:
     from prompt_toolkit.filters import Condition, has_completions
     from prompt_toolkit.history import FileHistory, InMemoryHistory
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.lexers import Lexer
     from prompt_toolkit.patch_stdout import patch_stdout
     from prompt_toolkit.shortcuts import CompleteStyle
     from prompt_toolkit.styles import Style
@@ -58,6 +61,15 @@ try:
 except ImportError:  # без prompt_toolkit остаётся простой режим
     HAVE_PT = False
     Completer = object
+    Lexer = object
+
+try:
+    import fileutil
+    import media
+    import paste
+    import webkit
+except ImportError as e:  # модули лежат рядом с client.py
+    sys.exit(f"Не найден модуль клиента ({e}). Файлы webkit.py, media.py, fileutil.py, paste.py должны лежать рядом с client.py.")
 
 console = Console(force_terminal=True if sys.stdout.isatty() else None)
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".mypy_cache"}
@@ -136,6 +148,10 @@ COMMANDS = [
     ("/drop", "<N>", "удалить сообщение из очереди"),
     ("/clearq", "", "очистить очередь"),
     ("/image", "<файл> [вопрос]", "показать модели картинку (если модель видит фото)"),
+    ("/paste", "[вопрос]", "отправить картинку, файлы или текст из буфера обмена"),
+    ("/audio", "<файл> [вопрос]", "аудио: модель послушает (или речь будет распознана)"),
+    ("/video", "<файл> [вопрос]", "видео: кадры и звук"),
+    ("/doctor", "", "проверить возможности: ffmpeg, речь, поиск, PDF..."),
     ("/memory", "[project] [add|edit|del]", "долгая память: просмотр и правка заметок"),
     ("/project", "[init]", "состояние проекта (папка .MiniCode)"),
     ("/permissions", "[del N | clear]", "запомненные разрешения проекта"),
@@ -146,7 +162,7 @@ COMMANDS = [
     ("/exit", "", "выйти"),
 ]
 CMD_NAMES = [c[0] for c in COMMANDS]
-ARG_CMDS = {"/cd", "/plan", "/edit", "/drop", "/image"}  # без аргумента бессмысленны: Enter добавит пробел
+ARG_CMDS = {"/cd", "/plan", "/edit", "/drop", "/image", "/audio", "/video"}  # без аргумента бессмысленны: Enter добавит пробел
 ALIASES = {"/quit": "/exit", "/h": "/help", "/?": "/help", "/usage": "/stats",
            "/info": "/stats", "/new": "/clear", "/reset": "/clear", "/continue": "/resume",
            "/c": "/resume", "/send": "/now", "/rm": "/drop", "/cancel": "/stop", "/mem": "/memory",
@@ -202,6 +218,7 @@ class Api:
         self.url = url.rstrip("/")
         self.s = requests.Session()
         self.s.headers["Authorization"] = f"Bearer {key}"
+        self.gzip = False  # сервер умеет принимать сжатые запросы (узнаём из /v1/info)
 
     @staticmethod
     def _detail(r):
@@ -224,7 +241,18 @@ class Api:
             raise ApiError(f"connection error: {e}", True)
         if r.status_code != 200:
             raise self._fail(r)
-        return r.json()
+        d = r.json()
+        self.gzip = bool(d.get("gzip_requests"))
+        return d
+
+    def _body(self, payload):
+        """JSON-тело запроса; история диалога большая, поэтому тело сжимается, если сервер это умеет."""
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdr = {"Content-Type": "application/json"}
+        if self.gzip and len(data) > 16384:
+            data = gzip.compress(data, 3)
+            hdr["Content-Encoding"] = "gzip"
+        return data, hdr
 
     def _req(self, method, path, **kw):
         try:
@@ -254,14 +282,15 @@ class Api:
         закрывается, и сервер прекращает генерацию. Со старым сервером без стриминга - обычный /v1/chat."""
         box = {}
         payload = {"agent": agent, "messages": messages, "env": env}
+        body, hdr = self._body(payload)
 
         def work():
             try:
-                r = self.s.post(f"{self.url}/v1/chat/stream", timeout=(10, 1800), stream=True, json=payload)
+                r = self.s.post(f"{self.url}/v1/chat/stream", timeout=(10, 1800), stream=True, data=body, headers=hdr)
                 box["r"] = r
                 if r.status_code == 404:  # старый сервер
                     r.close()
-                    r = box["r"] = self.s.post(f"{self.url}/v1/chat", timeout=(10, 900), json=payload)
+                    r = box["r"] = self.s.post(f"{self.url}/v1/chat", timeout=(10, 900), data=body, headers=hdr)
                     if r.status_code == 200:
                         box["done"] = r.json()
                     else:
@@ -375,29 +404,6 @@ def human(n):
         n /= 1024
 
 
-def html_to_text(h):
-    h = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", h)
-    h = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article)>", "\n", h)
-    h = html.unescape(re.sub(r"(?s)<[^>]+>", "", h))
-    h = re.sub(r"[ \t\r\f\v]+", " ", h)
-    return re.sub(r"\n\s*\n+", "\n\n", h).strip()
-
-
-def html_links(raw, base, limit=40):
-    """Ссылки страницы (текст, абсолютный URL): модель может перейти по ним на следующую страницу."""
-    out, seen = [], set()
-    for m in re.finditer(r"""(?is)<a\s[^>]*?href\s*=\s*["']([^"'#][^"']*)["'][^>]*>(.*?)</a>""", raw):
-        url = urllib.parse.urljoin(base, html.unescape(m.group(1)).strip())
-        text = html_to_text(m.group(2)).replace("\n", " ").strip()
-        if not url.startswith(("http://", "https://")) or url in seen or len(text) < 3:
-            continue
-        seen.add(url)
-        out.append((text[:80], url))
-        if len(out) >= limit:
-            break
-    return out
-
-
 def kill_tree(p):
     try:
         if os.name == "nt":
@@ -432,62 +438,6 @@ class BgProc:
             self.pos = len(self.buf)
             return s
 
-
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/124.0 Safari/537.36")
-
-
-def _ddg_url(href):
-    m = re.search(r"uddg=([^&]+)", href)
-    if m:
-        return urllib.parse.unquote(m.group(1))
-    return "https:" + href if href.startswith("//") else href
-
-
-def search_ddg_html(q, n, **_):
-    r = requests.post("https://html.duckduckgo.com/html/", data={"q": q}, timeout=20, headers={"User-Agent": UA})
-    links = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', r.text, re.S)
-    snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', r.text, re.S)
-    return [(html_to_text(t), _ddg_url(h), html_to_text(snips[i]) if i < len(snips) else "")
-            for i, (h, t) in enumerate(links[:n])]
-
-
-def search_ddg_lite(q, n, **_):
-    r = requests.post("https://lite.duckduckgo.com/lite/", data={"q": q}, timeout=20, headers={"User-Agent": UA})
-    links = (re.findall(r"""<a[^>]*?href=["']([^"']+)["'][^>]*?class=["']result-link["'][^>]*>(.*?)</a>""", r.text, re.S)
-             or re.findall(r"""<a[^>]*?class=["']result-link["'][^>]*?href=["']([^"']+)["'][^>]*>(.*?)</a>""", r.text, re.S))
-    snips = re.findall(r"""class=["']result-snippet["'][^>]*>(.*?)</td>""", r.text, re.S)
-    return [(html_to_text(t), _ddg_url(h), html_to_text(snips[i]) if i < len(snips) else "")
-            for i, (h, t) in enumerate(links[:n])]
-
-
-def _bing_url(url):
-    if "bing.com/ck/a" in url:  # ссылка-редирект: настоящий адрес в параметре u (base64 с префиксом a1)
-        v = urllib.parse.parse_qs(urllib.parse.urlparse(html.unescape(url)).query).get("u", [""])[0]
-        if v.startswith("a1"):
-            try:
-                return base64.urlsafe_b64decode(v[2:] + "=" * (-len(v[2:]) % 4)).decode("utf-8", "replace")
-            except Exception:
-                pass
-    return html.unescape(url)
-
-
-def search_bing(q, n, **_):
-    r = requests.get("https://www.bing.com/search", params={"q": q, "setlang": "ru"}, timeout=20,
-                     headers={"User-Agent": UA, "Accept-Language": "ru,en;q=0.8"})
-    out = []
-    for blk in re.findall(r'<li class="b_algo".*?</li>', r.text, re.S)[:n]:
-        m = re.search(r'<h2[^>]*><a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S)
-        sn = re.search(r"<p[^>]*>(.*?)</p>", blk, re.S)
-        if m:
-            out.append((html_to_text(m.group(2)), _bing_url(m.group(1)), html_to_text(sn.group(1)) if sn else ""))
-    return out
-
-
-def search_searx(q, n, searx=None, **_):
-    r = requests.get(searx.rstrip("/") + "/search", params={"q": q, "format": "json"}, timeout=20,
-                     headers={"User-Agent": UA})
-    return [(x.get("title", ""), x.get("url", ""), (x.get("content") or "")[:300]) for x in r.json().get("results", [])[:n]]
 
 
 # --------------------------------------------------------------------------- #
@@ -673,8 +623,8 @@ class Project:
     def save_context(self, messages, todos):
         cut = []
         for m in messages[-120:]:  # картинки в файл контекста не кладём (мегабайты base64)
-            c = str(m["content"])[:4000] + (" [image not restored]" if m.get("images") else "")
-            cut.append({k: v for k, v in {**m, "content": c}.items() if k != "images"})
+            c = str(m["content"])[:4000] + (" [attachment not restored]" if m.get("images") or m.get("audios") else "")
+            cut.append({k: v for k, v in {**m, "content": c}.items() if k not in ("images", "audios")})
         while cut and cut[0]["role"] != "user":
             cut.pop(0)
         self.write("context.json", {"saved": now_iso(), "messages": cut, "todos": [list(t) for t in todos]})
@@ -730,6 +680,10 @@ class Ui:
         self.t_ins = self.t_paste_nl = 0.0  # время последнего ввода символа / переноса строки от вставки
         self.arrow_history = False  # ↑/↓ листают историю (см. client_config.json: arrow_history)
         self.show_input = False  # пока модель работает, поле ввода спрятано; клавиша t показывает/прячет его
+        self.att = paste.Attachments()  # вложения строки ввода: [Image #1], [Pasted text #2 +40 lines]
+        self.vision_ok = False
+        self.get_root = Path.cwd
+        self.burst, self.burst_timer, self.in_paste = None, None, False  # вставка без bracketed paste (Windows)
 
     # ---- служебное
     def invalidate(self):
@@ -924,6 +878,7 @@ class Ui:
 
     def _load(self, buf, it, slot):
         self.show_input = True  # правка сообщения - поле ввода должно быть видно
+        self.att.restore(it.get("attach"))
         buf.text = it["text"]
         buf.cursor_position = len(buf.text)
         self.edit_item, self.edit_slot, self.edit_text = it, slot, it["text"]
@@ -941,11 +896,13 @@ class Ui:
             buf = s.default_buffer
             self.show_input = True
             if buf.text.strip():  # строка занята: дописываем, позицию в очереди не запоминаем
+                self.att.restore(it.get("attach"))
                 buf.text = buf.text + "\n" + it["text"]
                 buf.cursor_position = len(buf.text)
             else:
                 self._load(buf, it, idx)
         else:  # вызвано командой /edit: текст попадёт в следующую строку ввода
+            self.att.restore(it.get("attach"))
             self.prefill = it["text"]
             self.edit_item, self.edit_slot, self.edit_text = it, idx, it["text"]
         self.invalidate()
@@ -970,6 +927,8 @@ class Ui:
                 item = {"text": rec["text"]}
                 if rec.get("images"):
                     item["images"] = rec["images"]
+                if rec.get("attach"):
+                    item["attach"] = rec["attach"]
                 self._load(buf, item, 0)
                 self.note("сообщение возвращено на правку" + (" · контекст откатан до него" if rolled else ""), 6)
         self.invalidate()
@@ -981,7 +940,121 @@ class Ui:
         return (it, slot) if it is not None else (None, None)
 
     def mark_input(self, _=None):
-        self.t_ins = time.monotonic()
+        now = time.monotonic()
+        if self.in_paste:
+            self.t_ins = now
+            return
+        # Терминал без bracketed paste присылает вставку как очень быструю «печать». Серия из BURST_MIN символов
+        # подряд - вставка: когда она закончилась, длинный текст сворачивается в метку, путь к файлу разбирается.
+        if self.burst is None or now - self.t_ins > PASTE_GAP * 1.2:
+            s = self.session
+            self.burst = [(s.default_buffer.cursor_position - 1) if s is not None else 0, 0]
+        self.burst[1] += 1
+        self.t_ins = now
+        if self.burst[1] == paste.BURST_MIN:
+            self._arm_burst()
+
+    def _arm_burst(self):
+        if self.burst_timer is not None:
+            return
+        t = threading.Timer(0.18, self._burst_check)
+        t.daemon = True
+        self.burst_timer = t
+        t.start()
+
+    def _burst_check(self):
+        self.burst_timer = None
+        if time.monotonic() - self.t_ins < 0.15:
+            self._arm_burst()  # вставка ещё идёт
+            return
+        b, self.burst = self.burst, None
+        s = self.session
+        if not b or s is None:
+            return
+        try:
+            s.app.loop.call_soon_threadsafe(lambda: self._collapse(b))
+        except Exception:
+            pass
+
+    def _collapse(self, b):
+        try:
+            buf = self.session.default_buffer
+            start, end = b[0], buf.cursor_position
+            if start < 0 or end - start < paste.BURST_MIN or end > len(buf.text):
+                return
+            seg = buf.text[start:end]
+            if not (paste.is_long(seg) or paste.parse_paths(seg, self.get_root())):
+                return
+            buf.text = buf.text[:start] + buf.text[end:]
+            buf.cursor_position = start
+            self.insert_paste(buf, seg)
+        except Exception:
+            pass
+
+    def _path_piece(self, p):
+        root = self.get_root()
+        if p.is_file() and p.suffix.lower() in paste.IMG_EXT:
+            if not self.vision_ok:
+                self.note("модель не видит изображения (vision выключен): вставлен только путь", 6)
+                return paste.path_text(p, root)
+            try:
+                b64, dims, size = image_to_b64(p.read_bytes(), p.name)
+            except (ToolError, OSError) as e:
+                self.note(str(e), 6)
+                return paste.path_text(p, root)
+            return self.att.add_image(b64, p.name)
+        return paste.path_text(p, root)
+
+    def insert_paste(self, buf, data):
+        """Вставка в поле ввода: путь(и) к файлам, длинный текст (-> метка) или обычный текст."""
+        data = data.replace("\r\n", "\n").replace("\r", "\n")
+        if not data:
+            return
+        self.in_paste = True
+        try:
+            paths = paste.parse_paths(data, self.get_root())
+            if paths:
+                buf.insert_text(" ".join(self._path_piece(p) for p in paths) + " ")
+            elif paste.is_long(data):
+                buf.insert_text(self.att.add_text(data) + " ")
+            else:
+                buf.insert_text(data)
+        finally:
+            self.in_paste = False
+            self.t_ins = time.monotonic()
+        self.invalidate()
+
+    def paste_clipboard(self, buf):
+        """Ctrl+V / Alt+V: картинка из буфера обмена -> [Image #n]; скопированные файлы -> пути; иначе текст."""
+        err = ""
+        try:
+            got = paste.clipboard_image()
+        except paste.PasteError as e:
+            got, err = None, str(e)
+        if got is not None and not isinstance(got, list):
+            if not self.vision_ok:
+                self.note("модель не видит изображения (vision выключен на сервере)", 6)
+                return
+            try:
+                b64, dims, size = image_to_b64(paste.image_to_png(got), "clipboard.png")
+            except (ToolError, OSError, ValueError) as e:
+                self.note(f"не удалось вставить картинку: {e}", 6)
+                return
+            self.in_paste = True
+            try:
+                buf.insert_text(self.att.add_image(b64) + " ")
+            finally:
+                self.in_paste = False
+            self.note(f"🖼 картинка из буфера обмена вставлена ({dims}, {size // 1024} КБ)", 5)
+            return
+        if isinstance(got, list):
+            self.insert_paste(buf, "\n".join(str(p) for p in got))
+            return
+        text = paste.clipboard_text()
+        if text:
+            self.insert_paste(buf, text)
+        else:
+            self.note(err or "в буфере обмена нет ни картинки, ни текста", 5)
 
     def take_prefill(self):
         t, self.prefill = self.prefill, ""
@@ -1142,6 +1215,9 @@ class Executor:
         self.depth = 0  # для отступов в выводе субагентов
         self.spawn = None  # callback для spawn_agent
         self.images = []  # картинки, загруженные view_image: уйдут модели вместе с результатом инструмента
+        self.audios = []  # звук (base64 WAV), если модель умеет слушать сама: уйдёт вместе с результатом инструмента
+        self.info = {}    # сведения о сервере и модели (vision, audio, лимиты); обновляет App
+        self.whisper_model = "small"
 
     # ---- вывод/подтверждения
     def out(self, r):
@@ -1205,8 +1281,10 @@ class Executor:
     def run(self, name, a):
         try:
             self.ui.check()
-            if name != "multi_edit":
+            if name not in ("multi_edit", "archive"):
                 a = {k: (v[-1] if isinstance(v, list) else v) for k, v in a.items()}
+            elif name == "archive":
+                a = {k: (v[-1] if isinstance(v, list) and k != "source" else v) for k, v in a.items()}
             fn = getattr(self, f"t_{name}", None)
             if not fn:
                 raise ToolError(f"Unknown tool {name}")
@@ -1220,7 +1298,33 @@ class Executor:
 
     # ---- инструменты
     def t_read_file(self, a):
-        text, _ = self._read(self.resolve(a["path"]))
+        path = self.resolve(a["path"])
+        if not path.is_file():
+            raise ToolError(f"File not found: {path.name}")
+        mode = (a.get("mode") or "text").strip().lower()
+        if mode == "hex":
+            return fileutil.hexdump(path, max(0, int(a.get("offset") or 0)), int(a.get("limit") or 256))
+        ext = path.suffix.lower()
+        if ext in fileutil.DOC_EXT:  # PDF, DOCX, XLSX, PPTX...: достаём текст
+            try:
+                text = fileutil.read_document(path) or ""
+            except fileutil.FileError as e:
+                raise ToolError(str(e))
+            if not text.strip():
+                raise ToolError(f"{path.name}: no text found (scanned or image-only document). "
+                                f"Render pages to images and use view_image if you can see images.")
+            text = text.replace("\r\n", "\n")
+        else:
+            size = path.stat().st_size
+            if size > 40 * 1024 * 1024:
+                raise ToolError(f"{path.name} is {fileutil.human(size)}: too large to read at once. Use file_info, "
+                                f"search, or run_command (head/tail) to look at parts of it.")
+            data = path.read_bytes()
+            if fileutil.looks_binary(data[:8192]):
+                hint = ("view_image" if ext in IMAGE_EXT else "listen_audio / view_video"
+                        if ext in media.AUDIO_EXT | media.VIDEO_EXT else "file_info, or read_file with mode=hex")
+                raise ToolError(f"{path.name} is a binary file ({fileutil.human(size)}). Use {hint}.")
+            text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
         lines = text.split("\n")
         if lines and lines[-1] == "":
             lines.pop()  # хвостовой перевод строки - не отдельная строка
@@ -1235,6 +1339,13 @@ class Executor:
     def take_images(self):
         imgs, self.images = self.images, []
         return imgs
+
+    def take_audios(self):
+        auds, self.audios = self.audios, []
+        return auds
+
+    def cancelled(self):
+        return self.ui.cancel.is_set() or self.ui.quit
 
     def t_view_image(self, a):
         src = a["path"].strip()
@@ -1378,8 +1489,10 @@ class Executor:
             raise ToolError("where must be: content | names | all")
         pat = a["pattern"]
         try:
-            rx = re.compile(re.escape(pat) if str(a.get("regex", "true")).lower() == "false" else pat,
-                            re.I if truthy(a.get("ignore_case")) else 0)
+            src = re.escape(pat) if str(a.get("regex", "true")).lower() == "false" else pat
+            fl = re.I if truthy(a.get("ignore_case")) else 0
+            rx = re.compile(src, fl)
+            rx_all = re.compile(src, fl | re.M)  # быстрый отсев файлов без совпадений: один проход по всему тексту
         except re.error as e:
             raise ToolError(f"Bad regex: {e}")
         base = self.resolve(a.get("path") or ".")
@@ -1410,7 +1523,10 @@ class Executor:
                     continue
                 if b"\0" in data[:2048]:
                     continue
-                lines = data.decode("utf-8", "replace").splitlines()
+                text = data.decode("utf-8", "replace")
+                if not rx_all.search(text.replace("\r\n", "\n")):
+                    continue  # в большинстве файлов совпадений нет: построчный разбор им не нужен
+                lines = text.splitlines()
                 hits = [i for i, l in enumerate(lines) if rx.search(l)]
                 hitset, upto = set(hits), -1
                 for i in hits:
@@ -1542,61 +1658,399 @@ class Executor:
             if j.p.poll() is None:
                 kill_tree(j.p)
 
+    # ---- интернет (webkit.py)
+    @staticmethod
+    def _host(url):
+        return urllib.parse.urlparse(url).hostname or url
+
+    @staticmethod
+    def _find_passages(text, query, ctx=350, limit=8):
+        """Куски текста вокруг совпадений query. -> ([(начало, конец)], всего_совпадений)."""
+        q, low, hits, pos = query.strip().lower(), text.lower(), [], 0
+        while q and len(hits) < 400:
+            i = low.find(q, pos)
+            if i < 0:
+                break
+            hits.append((i, i + len(q)))
+            pos = i + len(q)
+        if not hits:  # точной фразы нет: ищем место, где рядом встречаются все слова запроса
+            words = re.findall(r"\w{3,}", q)
+            if len(words) > 1:
+                for m in re.finditer(re.escape(words[0]), low):
+                    win = low[max(0, m.start() - 400): m.start() + 400]
+                    if all(w in win for w in words[1:]):
+                        hits.append((m.start(), m.end()))
+                    if len(hits) >= 400:
+                        break
+        spans = []
+        for st, en in hits:
+            lo, hi = max(0, st - ctx), min(len(text), en + ctx)
+            if spans and lo <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], hi)
+            else:
+                spans.append((lo, hi))
+        return spans[:limit], len(hits)
+
     def t_web_fetch(self, a):
         url = a["url"].strip()
         if not re.match(r"^https?://", url):
             raise ToolError("URL must start with http:// or https://")
-        if not self.ask("web", Text(f"\nFetch {url}", "bold"), urllib.parse.urlparse(url).hostname or url):
+        if not self.ask("web", Text(f"\nFetch {url}", "bold"), self._host(url)):
             return self.denied()
-        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0 MiniCode", "Accept-Language": "ru,en;q=0.8"})
-        ctype = r.headers.get("content-type", "")
-        if ctype and not any(x in ctype for x in ("text", "json", "xml", "javascript")):
-            raise ToolError(f"Unsupported content type: {ctype}")
-        if "charset" not in ctype.lower() and (r.encoding or "").lower() == "iso-8859-1":
-            r.encoding = r.apparent_encoding  # сервер не назвал кодировку: requests по умолчанию читает как latin-1
-        raw, title, links = r.text, "", []
-        if "html" in ctype:
-            m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
-            title = html_to_text(m.group(1)).replace("\n", " ").strip() if m else ""
-            body = html_to_text(raw)
-            if str(a.get("links") or "").lower() in ("1", "true", "yes"):
-                links = html_links(raw, r.url)
-        else:
-            body = raw
         mx = max(500, min(int(a.get("max_chars") or 6000), LIM["fetch"]))
         try:
             off = max(0, int(a.get("offset") or 0))
         except ValueError:
             off = 0
-        chunk, total = body[off:off + mx], len(body)
-        head = f"[HTTP {r.status_code}] {r.url}" + (f"\nTitle: {title}" if title else "")
-        head += f"\n[characters {off}-{off + len(chunk)} of {total}" + (
-            f"; the page continues: call web_fetch again with offset={off + len(chunk)}]" if off + len(chunk) < total else "]")
-        res = head + "\n\n" + (chunk or "(no text at this offset)")
-        if links:
-            res += "\n\nLinks:\n" + "\n".join(f"- {t} - {u}" for t, u in links)
+        self.ui.set_status(f"читаю {self._host(url)}…")
+        try:
+            if truthy(a.get("raw")):
+                r = webkit.http_request("GET", url, max_bytes=3_000_000)
+                if r["body"] is None:
+                    raise ToolError(f"Not a text response ({r['ctype']}, {r['size']} bytes): use download_file.")
+                pg = {"url": r["url"], "status": r["status"], "title": "", "text": r["body"], "links": [],
+                      "meta": {}, "kind": "raw", "note": "", "ctype": r["ctype"]}
+            else:
+                pg = webkit.fetch_page(url, fresh=truthy(a.get("fresh")), cancel=self.cancelled)
+        except webkit.WebError as e:
+            raise ToolError(str(e))
+        if pg.get("note") and not pg["text"]:
+            return f"[HTTP {pg['status']}] {pg['url']}\n{pg['note']}"
+        body, total = pg["text"], len(pg["text"])
+        head = f"[HTTP {pg['status']}] {pg['url']}" + (f"  (cached)" if pg.get("cached") else "")
+        if pg["title"]:
+            head += f"\nTitle: {pg['title']}"
+        desc = pg["meta"].get("description") or pg["meta"].get("og:description")
+        if desc and off == 0 and not a.get("find") and desc[:60] not in body[:1500]:
+            head += f"\nDescription: {clip(desc, 300)}"
+        if pg.get("note"):
+            head += f"\nNote: {pg['note']}"
+        find = (a.get("find") or "").strip()
+        if find:
+            spans, n_hits = self._find_passages(body, find)
+            if not spans:
+                res = head + f"\n[no passages with '{find}' on this page ({total} characters); try other words or read from the start]"
+            else:
+                parts, used = [], 0
+                for lo, hi in spans:
+                    piece = body[lo:hi]
+                    if used + len(piece) > mx * 2:
+                        break
+                    parts.append(f"--- characters {lo}-{hi} ---\n{piece}")
+                    used += len(piece)
+                res = (head + f"\n[found '{find}': {n_hits} match(es), {len(parts)} passage(s) shown of {total} characters; "
+                       f"use offset=N to read around a passage]\n\n" + "\n\n".join(parts))
+        else:
+            chunk = body[off:off + mx]
+            head += (f"\n[characters {off}-{off + len(chunk)} of {total}"
+                     + (f"; more: call web_fetch again with offset={off + len(chunk)}" if off + len(chunk) < total else "") + "]")
+            res = head + "\n\n" + (chunk or "(no text at this offset)")
+        if truthy(a.get("links")) and pg["links"]:
+            res += "\n\nLinks:\n" + "\n".join(f"- {t} - {u}" for t, u in pg["links"][:50])
         return res
 
     def t_web_search(self, a):
-        q = a["query"].strip()
-        if not self.ask("web", Text(f"\nWeb search: {q}", "bold"), "search"):
-            return self.denied()
+        q = (a["query"] or "").strip()
+        if not q:
+            raise ToolError("Empty query.")
+        kind = (a.get("source") or "web").strip().lower()
+        if kind not in ("web", "news", "wikipedia"):
+            raise ToolError("source must be: web | news | wikipedia")
+        tm = (a.get("time") or "").strip().lower()[:1]
+        tm = tm if tm in ("d", "w", "m", "y") else ""
+        region = (a.get("region") or "").strip().lower()
+        if not region and kind == "web" and re.search(r"[а-яё]", q, re.I):
+            region = "ru"
+        try:
+            n_read = max(0, min(int(a.get("read") or 0), 3))
+        except ValueError:
+            n_read = 0
         n = max(1, min(int(a.get("max_results") or 5), 10))
-        engines = ([("searxng", search_searx)] if self.searx else []) + [
-            ("duckduckgo", search_ddg_html), ("duckduckgo-lite", search_ddg_lite), ("bing", search_bing)]
-        errors = []
-        for name, fn in engines:  # поисковики часто блокируют скрейпинг: пробуем по очереди
+        prev = f"\nWeb search ({kind}): {q}" + (f"  [+ open top {n_read}]" if n_read else "")
+        if not self.ask("web", Text(prev, "bold"), "search"):
+            return self.denied()
+        self.ui.set_status(f"ищу: {clip(q, 50)}…")
+        try:
+            res, engine, errs = webkit.web_search(q, n, region, tm, kind, searx=self.searx, cancel=self.cancelled)
+        except webkit.WebError as e:
+            raise ToolError(str(e))
+        if not res:
+            raise ToolError("Search returned nothing (" + "; ".join(errs[:4]) + "). Rephrase the query (fewer words, English), "
+                            "try source=wikipedia or news, or web_fetch a known URL. For weather: "
+                            "https://wttr.in/<city>?format=3")
+        when = {"d": "last day", "w": "last week", "m": "last month", "y": "last year"}.get(tm, "")
+        out = [f"[{engine}: {len(res)} results" + (f", {when}" if when else "") + "]"]
+        for k, (t, u, sn) in enumerate(res, 1):
+            out.append(f"{k}. {t}\n   {u}\n   {sn}")
+        for k, (t, u, sn) in enumerate(res[:n_read], 1):
             self.ui.check()
+            self.ui.set_status(f"открываю [{k}] {self._host(u)}…")
             try:
-                res = fn(q, n, searx=self.searx)
-            except Exception as e:
-                errors.append(f"{name}: {type(e).__name__}")
-                continue
-            if res:
-                return "\n".join(f"{k}. {t}\n   {u}\n   {sn}" for k, (t, u, sn) in enumerate(res, 1))
-            errors.append(f"{name}: no results")
-        raise ToolError("All search engines failed (" + "; ".join(errors) + "). For weather use web_fetch on "
-                        "https://wttr.in/<city>?format=3 ; otherwise web_fetch a known URL.")
+                pg = webkit.fetch_page(u, cancel=self.cancelled)
+                txt = pg["text"].strip()
+                out.append(f"\n=== [{k}] {pg['title'] or t} ({u}) ===\n" + (clip(txt, 1800) if txt else (pg.get("note") or "(no text)")))
+            except webkit.WebError as e:
+                out.append(f"\n=== [{k}] {u} ===\n(could not open: {e})")
+        out.append("\nSnippets are hints only: open the relevant pages with web_fetch (find=... jumps to a passage).")
+        return "\n".join(out)
+
+    def t_download_file(self, a):
+        url = a["url"].strip()
+        if not re.match(r"^https?://", url):
+            raise ToolError("URL must start with http:// or https://")
+        try:
+            mx = int(max(1.0, min(float(a.get("max_mb") or 200), 4000.0)) * 1048576)
+        except ValueError:
+            mx = 200 * 1048576
+        target = self.resolve(a["path"]) if a.get("path") else self.root
+        name = None
+        if not target.is_dir() and a.get("path") and not str(a["path"]).endswith(("/", "\\")):
+            dest = target
+        else:
+            target.mkdir(parents=True, exist_ok=True) if a.get("path") else None
+            try:  # имя файла из заголовков сервера (Content-Disposition) или из адреса
+                hr = webkit.session().head(url, timeout=10, allow_redirects=True)
+                name = webkit.filename_from_response(hr, url)
+            except Exception:
+                name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]) or "download"
+            dest = self.resolve(str((target / name).relative_to(self.root))) if target.is_relative_to(self.root) else target / name
+        resume = truthy(a.get("resume"))
+        if dest.exists() and not truthy(a.get("overwrite")) and not resume:
+            raise ToolError(f"{self.show(dest)} already exists. Use overwrite=true or another path.")
+        if not self.ask("download", Text(f"\nDownload {url}\n  -> {self.show(dest)}   (limit {fileutil.human(mx)})", "bold"),
+                        self._host(url)):
+            return self.denied()
+        t0 = time.time()
+
+        def progress(done, total, speed):
+            pct = f" из {fileutil.human(total)} ({100 * done // total}%)" if total else ""
+            self.ui.set_status(f"скачиваю {dest.name}: {fileutil.human(done)}{pct} · {fileutil.human(speed)}/с")
+
+        try:
+            path, size, sha, ctype, _ = webkit.download(url, dest, mx, progress, self.cancelled, resume=resume)
+        except webkit.WebError as e:
+            raise ToolError(str(e))
+        ext = path.suffix.lower()
+        nxt = ("view_image" if ext in IMAGE_EXT else "view_video / listen_audio" if ext in media.AUDIO_EXT | media.VIDEO_EXT
+               else "archive (action=extract)" if ext in (".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz") else "read_file / file_info")
+        return (f"Saved {self.show(path)}: {fileutil.human(size)}, {ctype or 'unknown type'}, "
+                f"{time.time() - t0:.1f}s\nsha256 {sha}\nNext: {nxt}")
+
+    def t_http_request(self, a):
+        url = a["url"].strip()
+        if not re.match(r"^https?://", url):
+            raise ToolError("URL must start with http:// or https://")
+        method = (a.get("method") or "GET").strip().upper()
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            raise ToolError("method must be GET, POST, PUT, PATCH, DELETE or HEAD")
+        headers = {}
+        for line in (a.get("headers") or "").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip()] = v.strip()
+        body = a.get("body")
+        mx = max(500, min(int(a.get("max_chars") or 6000), LIM["fetch"]))
+        kind = "web" if method in ("GET", "HEAD") else "web_post"
+        prev = f"\n{method} {url}" + (f"\n{clip(body, 300)}" if body else "") + (f"\nheaders: {', '.join(headers)}" if headers else "")
+        if not self.ask(kind, Text(prev, "bold"), self._host(url)):
+            return self.denied()
+        self.ui.set_status(f"{method} {self._host(url)}…")
+        try:
+            r = webkit.http_request(method, url, headers, body, max_bytes=2_000_000)
+        except webkit.WebError as e:
+            raise ToolError(str(e))
+        hs = []
+        for k, v in r["headers"].items():
+            kl = k.lower()
+            if kl == "set-cookie":
+                v = v.split("=", 1)[0] + "=<hidden>"
+            elif kl in ("authorization", "proxy-authorization"):
+                v = "<hidden>"
+            hs.append(f"{k}: {clip(v, 160)}")
+        res = [f"[HTTP {r['status']} {r['reason']}] {r['url']}" + (f"  (redirects: {r['history']})" if r["history"] else ""),
+               f"{r['elapsed']:.2f}s, {r['size']} bytes" + (" (cut at 2 MB)" if r["over"] else ""), "\n".join(hs[:30])]
+        if r["body"] is not None:
+            b = r["body"]
+            if "json" in r["ctype"]:
+                try:
+                    b = json.dumps(json.loads(b), ensure_ascii=False, indent=1)
+                except ValueError:
+                    pass
+            elif "html" in r["ctype"]:
+                b = webkit.extract_html(b, r["url"])["text"]
+            res.append("\n" + truncate(b, mx))
+        elif method != "HEAD":
+            res.append(f"\n(binary body, {r['ctype'] or 'unknown type'}: use download_file to save it)")
+        return "\n".join(res)
+
+    # ---- файлы: сведения, копирование, архивы
+    def t_file_info(self, a):
+        path = self.resolve(a.get("path") or ".")
+        self.ui.set_status(f"изучаю {path.name or '.'}…")
+        try:
+            return truncate(fileutil.file_info(path, self.root, a.get("hash") or "", truthy(a.get("hidden")),
+                                               cancel=self.cancelled), LIM["read"])
+        except fileutil.FileError as e:
+            raise ToolError(str(e))
+
+    def t_copy_path(self, a):
+        src, dst = self.resolve(a["source"]), self.resolve(a["destination"])
+        if not src.exists():
+            raise ToolError("Source not found.")
+        if dst.exists() and not truthy(a.get("overwrite")):
+            raise ToolError("Destination already exists (use overwrite=true to replace it).")
+        if src.is_dir() and (dst == src or src in dst.parents):
+            raise ToolError("Cannot copy a folder into itself.")
+        if not self.ask("copy_path", Text(f"\nCopy {self.show(src)} -> {self.show(dst)}", "bold"), self.show(src)):
+            return self.denied()
+        if dst.exists():
+            shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, symlinks=True)
+            n = sum(len(f) for _, _, f in os.walk(dst))
+            return f"Copied folder {self.show(src)} -> {self.show(dst)} ({n} files)."
+        shutil.copy2(src, dst)
+        return f"Copied {self.show(src)} -> {self.show(dst)} ({fileutil.human(dst.stat().st_size)})."
+
+    def t_archive(self, a):
+        action = (a.get("action") or "").strip().lower()
+        path = self.resolve(a["path"])
+        try:
+            if action == "list":
+                if not path.is_file():
+                    raise ToolError("Archive not found.")
+                return truncate(fileutil.archive_list(path), LIM["read"])
+            if action == "extract":
+                if not path.is_file():
+                    raise ToolError("Archive not found.")
+                stem = re.sub(r"(\.tar\.(gz|bz2|xz)|\.(zip|tar|tgz|tbz2|txz))$", "", path.name, flags=re.I)
+                dest = self.resolve(a.get("destination") or str(path.with_name(stem).relative_to(self.root)
+                                                                 if path.is_relative_to(self.root) else stem))
+                if not self.ask("archive", Text(f"\nExtract {self.show(path)} -> {self.show(dest)}", "bold"), self.show(path)):
+                    return self.denied()
+                self.ui.set_status(f"распаковываю {path.name}…")
+                n, size = fileutil.archive_extract(path, dest, a.get("only"), self.cancelled)
+                return f"Extracted {n} files ({fileutil.human(size)}) into {self.show(dest)}."
+            if action == "create":
+                raw = a.get("source")
+                srcs = raw if isinstance(raw, list) else str(raw or "").split("\n")
+                srcs = [x.strip() for x in srcs if x and x.strip()]
+                if not srcs:
+                    raise ToolError("create needs source (a file or folder; repeat the argument or use one per line).")
+                if path.exists():
+                    raise ToolError(f"{self.show(path)} already exists.")
+                paths = [self.resolve(x) for x in srcs]
+                if not self.ask("archive", Text(f"\nCreate {self.show(path)} from {', '.join(self.show(p) for p in paths)}", "bold"),
+                                self.show(path)):
+                    return self.denied()
+                self.ui.set_status(f"архивирую в {path.name}…")
+                n, size = fileutil.archive_create(path, paths, self.root, cancel=self.cancelled)
+                return f"Created {self.show(path)}: {n} files, {fileutil.human(size)} -> {fileutil.human(path.stat().st_size)}."
+        except fileutil.FileError as e:
+            raise ToolError(str(e))
+        raise ToolError("action must be: list | create | extract")
+
+    # ---- звук и видео (media.py)
+    def _media_file(self, a):
+        path = self.resolve(a["path"])
+        if not path.is_file():
+            raise ToolError(f"File not found: {a['path']}")
+        return path
+
+    def _grab_audio(self, path, start, end, info):
+        """Звук отрезка для модели, которая слушает сама, либо текст распознавания. -> (текст, base64 или None)."""
+        dur = info.get("duration") or 0
+        end_eff = min(end, dur) if (end is not None and dur) else (end if end is not None else (dur or None))
+        if self.info.get("audio"):
+            cap = int(self.info.get("max_audio_seconds") or 120)
+            cut = end_eff is not None and end_eff - start > cap
+            seg_end = start + cap if cut else end_eff
+            wav = media.extract_audio(path, start, seg_end, cancel=self.cancelled)
+            try:
+                b64 = base64.b64encode(Path(wav).read_bytes()).decode()
+            finally:
+                try:
+                    os.unlink(wav)
+                except OSError:
+                    pass
+            txt = f"audio {media.fmt_time(start)}-{media.fmt_time(seg_end or dur)} attached (listen to it now)"
+            if cut:
+                txt += f"; clips are limited to {cap}s: call again with start={media.fmt_time(seg_end)} for the rest"
+            return txt, b64
+        self.ui.set_status(f"распознаю речь: {path.name}…")
+        wav = media.extract_audio(path, start, end_eff, cancel=self.cancelled)
+        try:
+            text, lang = media.transcribe(wav, self._lang, self.whisper_model, self.cancelled, start)
+        finally:
+            try:
+                os.unlink(wav)
+            except OSError:
+                pass
+        rng = f"{media.fmt_time(start)}-{media.fmt_time(end_eff or dur)}"
+        if not text.strip():
+            return f"no speech found in {rng} (silence, music or noise: sounds other than speech cannot be described)", None
+        return (f"speech transcript {rng}, language {lang or '?'} ({media.whisper_engine()}, model {self.whisper_model}; "
+                f"machine transcription, may contain errors; only speech, no music or other sounds)\n{text}"), None
+
+    def t_listen_audio(self, a):
+        path = self._media_file(a)
+        try:
+            info = media.probe(path)
+            if not media.has_stream(info, "audio"):
+                return f"{path.name} has no audio track.\n" + media.describe(info)
+            start = media.parse_time(a.get("start"), 0.0)
+            end = media.parse_time(a.get("end"), None)
+            dur = info.get("duration") or 0
+            if dur and start >= dur:
+                raise ToolError(f"start {media.fmt_time(start)} is past the end ({media.fmt_time(dur)}).")
+            self._lang = (a.get("language") or "").strip() or None
+            txt, b64 = self._grab_audio(path, start, end, info)
+        except media.MediaError as e:
+            raise ToolError(str(e))
+        if b64:
+            self.audios.append(b64)
+        return f"{path.name}: {txt}\n(total length {media.fmt_time(info.get('duration'))})"
+
+    def t_view_video(self, a):
+        path = self._media_file(a)
+        try:
+            info = media.probe(path)
+            if not media.has_stream(info, "video"):
+                return f"{path.name} has no video track (try listen_audio).\n" + media.describe(info)
+            dur = info.get("duration") or 0
+            start = media.parse_time(a.get("start"), 0.0)
+            end = media.parse_time(a.get("end"), None)
+            if dur and start >= dur:
+                raise ToolError(f"start {media.fmt_time(start)} is past the end ({media.fmt_time(dur)}).")
+            out = [f"{path.name}\n" + media.describe(info)]
+            if self.info.get("vision"):
+                n = max(1, min(int(a.get("frames") or 8), 24))
+                it, ctx = int(self.info.get("image_tokens") or 1100), int(self.info.get("context_limit") or 0)
+                cap = max(2, int(ctx * 0.2 / it)) if ctx else 24  # кадры не должны съесть контекст
+                if n > cap:
+                    out.append(f"(frames limited to {cap}: each frame costs ~{it} tokens of context)")
+                    n = cap
+                self.ui.set_status(f"достаю кадры: {path.name}…")
+                frames = media.extract_frames(path, n, start, end, duration=dur, cancel=self.cancelled)
+                for _, jpg in frames:
+                    self.images.append(base64.b64encode(jpg).decode())
+                out.append(f"{len(frames)} frames attached, in time order, at: " + ", ".join(media.fmt_time(t) for t, _ in frames)
+                           + "\nLook at them now. To see a part in more detail call again with start/end.")
+            else:
+                out.append("(frames are not shown: the model cannot see images; only metadata and speech are available)")
+            if truthy(a.get("speech", "true")) and media.has_stream(info, "audio"):
+                self._lang = (a.get("language") or "").strip() or None
+                try:
+                    txt, b64 = self._grab_audio(path, start, end, info)
+                    out.append(txt)
+                    if b64:
+                        self.audios.append(b64)
+                except media.MediaError as e:
+                    out.append(f"(speech not processed: {e})")
+        except media.MediaError as e:
+            raise ToolError(str(e))
+        return "\n".join(out)
 
     # ---- память
     def memory_store(self, scope):
@@ -1737,6 +2191,25 @@ def build_keys(ui):
         burst, last_vert[0] = now - last_vert[0] < 0.12, now
         return burst
 
+    # --- вставка: bracketed paste (почти все терминалы кроме Windows), Ctrl+V / Alt+V (картинка из буфера обмена)
+    @kb.add(Keys.BracketedPaste, filter=~hidden)
+    def _(event):
+        ui.insert_paste(event.current_buffer, event.data)
+
+    @kb.add("c-v", filter=~hidden)
+    @kb.add("escape", "v", filter=~hidden)
+    def _(event):
+        ui.paste_clipboard(event.current_buffer)
+
+    after_mark = Condition(lambda: paste.placeholder_end(get_app().current_buffer.text,
+                                                         get_app().current_buffer.cursor_position) is not None)
+
+    @kb.add("backspace", filter=after_mark & ~hidden)
+    def _(event):  # Backspace сразу после метки [Image #1] / [Pasted text #2 ...] стирает её целиком
+        b = event.current_buffer
+        start = paste.placeholder_end(b.text, b.cursor_position)
+        b.delete_before_cursor(b.cursor_position - start)
+
     @kb.add("enter")
     def _(event):
         buf = event.current_buffer
@@ -1846,6 +2319,24 @@ def build_keys(ui):
     return kb
 
 
+class AttachLexer(Lexer):
+    """Подсвечивает метки вложений [Image #1], [Pasted text #2 +40 lines] в строке ввода."""
+
+    def lex_document(self, document):
+        lines = document.lines
+
+        def line(i):
+            text, out, pos = lines[i], [], 0
+            for m in paste.PH_RX.finditer(text):
+                if m.start() > pos:
+                    out.append(("", text[pos:m.start()]))
+                out.append(("class:attach", m.group(0)))
+                pos = m.end()
+            out.append(("", text[pos:]))
+            return out
+        return line
+
+
 PT_STYLE = None
 if HAVE_PT:
     PT_STYLE = Style.from_dict({
@@ -1859,7 +2350,7 @@ if HAVE_PT:
         "tbtext": "bg:#202020 #9e9e9e", "tbq": "bg:#5f5f00 #ffffff bold", "tbwarn": "bg:#202020 #ffaf00 bold",
         "btn": "bg:#3a3a3a #ffffff bold", "btn-y": "bg:#005f00 #ffffff bold",
         "btn-n": "bg:#870000 #ffffff bold", "btn-a": "bg:#005f87 #ffffff bold",
-        "btn-k": "bg:#5f5f87 #ffffff bold",
+        "btn-k": "bg:#5f5f87 #ffffff bold", "attach": "bg:#005f87 #ffffff",
     })
 
 
@@ -1870,6 +2361,8 @@ class App:
     def __init__(self, api, info, root, auto, unsafe, ui):
         self.api, self.info, self.ui = api, info, ui
         self.ex = Executor(root, ui, auto, unsafe)
+        ui.get_root = lambda: self.ex.root
+        self.apply_info()
         self.ex.spawn = self.spawn
         self.ex.acct = ServerMemory(api) if info.get("memory", True) else None
         self.proj = None
@@ -1944,7 +2437,7 @@ class App:
         for it in self.ui.take_injections():
             console.print(Text.assemble(("↳ ", "bold green"), (clip(it["text"], 300), ""), ("  (добавлено в ход)", "dim")))
             m = {"role": "user", "content": "[The user sent a new message while you were working. Take it into account "
-                 "now: adjust your plan, answer it, or finish the current work first.]\n" + it["text"]}
+                 "now: adjust your plan, answer it, or finish the current work first.]\n" + paste.expand(it["text"], it.get("attach"))}
             if it.get("images"):
                 m["images"] = it["images"]
             messages.append(m)
@@ -1957,6 +2450,11 @@ class App:
         for m in with_img[:-keep]:
             n = len(m.pop("images"))
             m["content"] = str(m["content"]) + f"\n[{n} image(s) removed from context to save space]"
+        keep_a = max(1, int(self.info.get("max_audios", 2)))
+        with_aud = [m for m in messages if m.get("audios")]
+        for m in with_aud[:-keep_a]:
+            n = len(m.pop("audios"))
+            m["content"] = str(m["content"]) + f"\n[{n} audio clip(s) removed from context to save space]"
 
     def rollback(self, rec):
         """↑ после стопа вернул сообщение на правку: убираем из контекста этот прерванный ход целиком,
@@ -2098,6 +2596,9 @@ class App:
             imgs = self.ex.take_images()
             if imgs:
                 tool_msg["images"] = imgs
+            auds = self.ex.take_audios()
+            if auds:
+                tool_msg["audios"] = auds
             messages.append(tool_msg)
         if self.ex.depth == 0 and ui.ask(f"Достигнут лимит шагов ({max_steps}). Продолжить ещё столько же?",
                                          "choice", "yn", "n")[0] == "y":
@@ -2158,7 +2659,7 @@ class App:
         self.turn_gen = [0, 0.0]
         self.header(started, text if item.get("echo") else None)
         self.refresh_env()
-        first = {"role": "user", "content": text}
+        first = {"role": "user", "content": paste.expand(text, item.get("attach"))}
         if item.get("images"):
             first["images"] = item["images"]
         self.messages.append(first)
@@ -2171,7 +2672,8 @@ class App:
             if self.messages[-1]["role"] == "assistant":
                 self.messages.append({"role": "tool", "name": "system", "content": "Interrupted by user."})
             if self.ui.cancel_reason == "stop":  # остановил пользователь (не /now): ↑ вернёт сообщение на правку
-                self.ui.stopped = {"text": text, "images": item.get("images"), "first": first, "turn": self.turn_id}
+                self.ui.stopped = {"text": text, "images": item.get("images"), "attach": item.get("attach"),
+                                   "first": first, "turn": self.turn_id}
                 console.print("[dim]↑ вернёт это сообщение в строку ввода на правку[/]")
         except ApiError as e:
             mark = "✗ ошибка сервера"
@@ -2252,6 +2754,35 @@ class App:
         ui.invalidate()
 
     # ---- команды
+    def apply_info(self):
+        """Сведения о сервере и модели нужны инструментам (vision, звук, лимиты) и вставке картинок."""
+        i = self.info
+        self.ui.vision_ok = bool(i.get("vision"))
+        self.ex.info = i
+        self.ex.whisper_model = os.environ.get("MINICODE_WHISPER_MODEL") or i.get("whisper_model") or "small"
+
+    def media_line(self):
+        c = media.capabilities()
+        audio = ("нативно (модель слышит)" if self.info.get("audio")
+                 else f"через {c['whisper']}" if c["whisper"] else "нет распознавания речи (pip install faster-whisper)")
+        video = ("кадры + звук" if c["ffmpeg"] and self.info.get("vision") else "только звук и сведения" if c["ffmpeg"]
+                 else "нет ffmpeg (установите ffmpeg или pip install imageio-ffmpeg)")
+        try:
+            import ddgs  # noqa: F401
+            srch = "DuckDuckGo (ddgs)"
+        except ImportError:
+            try:
+                import duckduckgo_search  # noqa: F401
+                srch = "DuckDuckGo (ddgs)"
+            except ImportError:
+                srch = "резервные движки (pip install ddgs - надёжнее)"
+        try:
+            import trafilatura  # noqa: F401
+            parser = "trafilatura"
+        except ImportError:
+            parser = "встроенный (pip install trafilatura - точнее)"
+        return f"звук: {audio} · видео: {video}\nпоиск: {srch} · разбор страниц: {parser}"
+
     def banner(self):
         i = self.info
         u, lim = i["usage_today"], i["limits"]
@@ -2259,6 +2790,7 @@ class App:
         console.print(f"[dim]dir: {self.ex.root}\n"
                       f"tokens today: {u['tokens']}/{lim['tokens_per_day']} · "
                       f"контекст: {ktok(i.get('context_limit'))} ток · фото: {'да' if i.get('vision') else 'нет'}\n"
+                      f"{self.media_line()}\n"
                       f"tools: {', '.join(i['agents']['main'])}\n"
                       f"/help - команды · / - подсказки · Esc - стоп · ↑ - правка очереди/история[/]\n")
 
@@ -2288,6 +2820,7 @@ class App:
 
     def show_stats(self, only_limits=False):
         self.info = self.api.info()
+        self.apply_info()
         i, lim, s = self.info, self.info["limits"], self.info["status"]
         cap, used = lim["tokens_per_day"], s["tokens_today"]
         pct = 100 * used / cap if cap else 100
@@ -2342,6 +2875,9 @@ class App:
         "  /clearq               очистить очередь\n"
         "[bold]Фото[/]\n"
         "  /image <файл> [вопрос]  показать модели картинку (если модель видит фото; сама модель смотрит файлы и URL инструментом view_image)\n"
+        "  /paste [вопрос]       отправить то, что лежит в буфере обмена: картинку, скопированные файлы или текст\n"
+        "  /audio, /video <файл> [вопрос]  дать модели послушать запись / посмотреть видео (кадры и речь)\n"
+        "  /doctor               что умеет эта установка: ffmpeg, распознавание речи, поиск, PDF, зрение и слух модели\n"
         "[bold]Память и проект[/]\n"
         "  /memory               долгая память: заметки аккаунта (на сервере) и проекта; модель читает и пишет их сама\n"
         "  /memory add|edit|del  править заметки (/memory project ... - память проекта)\n"
@@ -2363,6 +2899,11 @@ class App:
         "уходит модели при ближайшем обращении к ней, не дожидаясь конца хода; в очереди его можно править (↑, клик ⏳N), "
         "удалить (✕, /drop N, Delete на сообщении, взятом на правку)\n"
         "  Вставка текста с переносами строк не отправляет сообщение; Alt+Enter, Ctrl+J, «\\»+Enter   новая строка\n"
+        "  Ctrl+V / Alt+V        вставить из буфера обмена: картинка -> метка [Image #1], скопированные файлы -> пути "
+        "(на Windows Ctrl+V перехватывает сам терминал: для картинок жмите Alt+V или /paste)\n"
+        "  Вставка длинного текста сворачивается в метку [Pasted text #1 +40 lines] (модели уходит целиком); "
+        "путь к файлу (перетащите файл в окно) вставляется как путь, а картинка - как метка [Image #2: имя.png]; "
+        "Backspace сразу после метки стирает её целиком\n"
         "  Esc                   стоп (на вопросе «Allow…?» - отказ)\n"
         "  Ctrl+C                очистить строку / стоп; дважды - выход\n"
         "[bold]Мышь[/]\n"
@@ -2392,6 +2933,96 @@ class App:
         text = m.group(4).strip() or "Describe this image."
         console.print(f"[dim]🖼 {escape(path.name)} ({dims}, {size // 1024} KB)[/]")
         self.enqueue({"text": text, "images": [b64]})
+
+    def cmd_paste(self, arg):
+        """/paste [вопрос]: то, что лежит в буфере обмена (картинка, скопированные файлы, текст), уходит сообщением."""
+        err = ""
+        try:
+            got = paste.clipboard_image()
+        except paste.PasteError as e:
+            got, err = None, str(e)
+        q = arg.strip()
+        imgs, extra = [], []
+        files = got if isinstance(got, list) else []
+        if got is not None and not isinstance(got, list):
+            if not self.info.get("vision"):
+                console.print("[yellow]модель не работает с фото (vision выключен на сервере)[/]")
+                return
+            try:
+                b64, dims, size = image_to_b64(paste.image_to_png(got), "clipboard.png")
+            except (ToolError, OSError, ValueError) as e:
+                console.print(f"[red]{escape(str(e))}[/]")
+                return
+            imgs.append(b64)
+            console.print(f"[dim]🖼 картинка из буфера обмена ({dims}, {size // 1024} KB)[/]")
+        for p in files:
+            if p.suffix.lower() in IMAGE_EXT and p.is_file() and self.info.get("vision"):
+                try:
+                    imgs.append(image_to_b64(p.read_bytes(), p.name)[0])
+                    console.print(f"[dim]🖼 {escape(p.name)}[/]")
+                    continue
+                except (ToolError, OSError):
+                    pass
+            extra.append(paste.path_text(p, self.ex.root))
+        text = ""
+        if not imgs and not extra:
+            text = paste.clipboard_text() or ""
+            if not text:
+                console.print(f"[yellow]{escape(err or 'в буфере обмена нет ни картинки, ни файлов, ни текста')}[/]")
+                return
+        body = "\n".join(x for x in (q, " ".join(extra), text) if x) or ("Describe this image." if imgs else "")
+        item = {"text": body}
+        if imgs:
+            item["images"] = imgs
+        self.enqueue(item)
+
+    def cmd_media(self, kind, arg):
+        """/audio и /video <файл> [вопрос]: сообщение для модели с путём к файлу; смотрит и слушает она сама инструментами."""
+        m = re.match(r"""^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s*(.*)$""", arg, re.S)
+        if not m:
+            console.print(f"usage: /{kind} <файл> [вопрос]")
+            return
+        raw = m.group(1) or m.group(2) or m.group(3)
+        path = Path(os.path.expanduser(raw))
+        path = (path if path.is_absolute() else self.ex.root / path).resolve()
+        if not path.is_file():
+            console.print(f"[red]файла нет: {escape(str(path))}[/]")
+            return
+        if kind == "video" and path.suffix.lower() not in media.VIDEO_EXT:
+            console.print("[yellow]расширение не похоже на видео, но попробуем[/]")
+        rel = paste.path_text(path, self.ex.root)
+        q = m.group(4).strip()
+        tool = "view_video" if kind == "video" else "listen_audio"
+        default = ("Look at this video and describe what happens, including what is said." if kind == "video"
+                   else "Listen to this recording and give me the transcript and a short summary.")
+        self.enqueue({"text": f"{q or default}\n\nFile: {rel} (use the {tool} tool)"})
+
+    def cmd_doctor(self):
+        c = media.capabilities()
+        i = self.info
+        t = Table(title="Возможности", show_header=True, header_style="bold")
+        t.add_column("Что"), t.add_column("Состояние"), t.add_column("Как включить")
+        ok = lambda v: "[green]да[/]" if v else "[red]нет[/]"  # noqa: E731
+
+        def have(mod):
+            try:
+                __import__(mod)
+                return True
+            except Exception:
+                return False
+        t.add_row("Модель видит изображения", ok(i.get("vision")), "config.json сервера: vision")
+        t.add_row("Модель слышит звук сама", ok(i.get("audio")), "backend=openai и audio=true (llama.cpp / vLLM)")
+        t.add_row("Возможности модели (по данным сервера)", ", ".join(i.get("model_capabilities") or []) or "-", "")
+        t.add_row("ffmpeg (видео, звук)", ok(c["ffmpeg"]), "установить ffmpeg или pip install imageio-ffmpeg")
+        t.add_row("ffprobe (сведения о медиа)", ok(c["ffprobe"]), "идёт вместе с ffmpeg (запасной путь есть)")
+        t.add_row("Распознавание речи", c["whisper"] or "[red]нет[/]", "pip install faster-whisper")
+        t.add_row("Pillow (картинки, буфер обмена)", ok(c["pillow"]), "pip install pillow")
+        t.add_row("Поиск DuckDuckGo (ddgs)", ok(have("ddgs") or have("duckduckgo_search")), "pip install ddgs")
+        t.add_row("Разбор страниц trafilatura", ok(have("trafilatura")), "pip install trafilatura (иначе встроенный разбор)")
+        t.add_row("Чтение PDF (pypdf)", ok(have("pypdf")), "pip install pypdf")
+        t.add_row("Сжатие запросов к серверу", ok(self.api.gzip), "включено, если сервер новый")
+        t.add_row("Модель распознавания речи", self.ex.whisper_model, "MINICODE_WHISPER_MODEL=tiny|base|small|medium|large-v3")
+        console.print(t)
 
     def show_queue(self):
         q = list(self.ui.queue)
@@ -2596,6 +3227,12 @@ class App:
             console.print(f"[dim]очередь очищена ({n})[/]")
         elif cmd == "/image":
             self.cmd_image(arg)
+        elif cmd == "/paste":
+            self.cmd_paste(arg)
+        elif cmd in ("/audio", "/video"):
+            self.cmd_media(cmd[1:], arg)
+        elif cmd == "/doctor":
+            self.cmd_doctor()
         elif cmd == "/memory":
             self.cmd_memory(arg)
         elif cmd == "/project":
@@ -2614,11 +3251,19 @@ class App:
         """Строка из поля ввода (prompt_toolkit). -> False, если нужно выйти."""
         ui = self.ui
         line = line.strip()
+        # вложения строки ввода: метки [Image #n] -> картинки, [Pasted text #n] -> текст (разворачивается перед отправкой)
+        imgs, used, lost = ui.att.collect(line)
+        for t in lost:
+            line = line.replace(t, "")
+        if lost:
+            console.print(f"[yellow]метка без вложения убрана из сообщения: {escape(', '.join(lost))} "
+                          f"(вложения живут, пока метка не стёрта; из истории они не восстанавливаются)[/]")
+            line = line.strip()
         edit_item, edit_slot = ui.take_edit()  # правили сообщение из очереди / прерванное: вернуть на то же место
         tok0 = line.split(None, 1)[0] if line else ""
         cmd = resolve_cmd(tok0) if line.startswith("/") else None
         q = ui.pending
-        if q is not None and not (q["kind"] == "text" and cmd) and ui.answer(line):
+        if q is not None and not (q["kind"] == "text" and cmd) and ui.answer(paste.expand(line, used)):
             return True
         if not line:
             return True
@@ -2634,7 +3279,7 @@ class App:
             console.print("[red]неизвестная команда[/]" + (f" · возможно: {', '.join(near)}" if near else "") + " · /help")
             return True
         if cmd:
-            arg = line[len(tok0):].strip()
+            arg = paste.expand(line[len(tok0):].strip(), used)
             if cmd in DEFERRED:
                 self.enqueue({"text": f"{cmd} {arg}".strip()})
             else:
@@ -2643,8 +3288,12 @@ class App:
         if q is not None:
             console.print("[dim]агент ждёт ответ на вопрос (y/n/a или кнопки): сообщение поставлено в очередь[/]")
         item = {"text": line}
-        if edit_item is not None and edit_item.get("images"):
-            item["images"] = edit_item["images"]
+        if used:
+            item["attach"] = used
+        if imgs:
+            item["images"] = imgs
+        elif edit_item is not None and edit_item.get("images") and not edit_item.get("attach"):
+            item["images"] = edit_item["images"]  # картинка из /image: у неё нет метки в тексте
         self.enqueue(item, edit_slot)
         return True
 
@@ -2698,7 +3347,7 @@ class App:
         session = PromptSession(
             message=ui.prompt_message, completer=SlashCompleter(self), complete_while_typing=True,
             complete_style=CompleteStyle.COLUMN, reserve_space_for_menu=8, history=history,
-            key_bindings=build_keys(ui), bottom_toolbar=ui.toolbar, style=PT_STYLE,
+            key_bindings=build_keys(ui), bottom_toolbar=ui.toolbar, style=PT_STYLE, lexer=AttachLexer(),
             mouse_support=Condition(lambda: ui.mouse), refresh_interval=0.25, enable_history_search=False,
             auto_suggest=None)  # серых подсказок из прошлых сообщений нет
         session.default_buffer.on_text_insert += ui.mark_input  # для распознавания вставки (см. Enter в build_keys)

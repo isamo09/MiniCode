@@ -3,5 +3,10 @@
   "date": "2026-11-29",
   "tokens": 2429,
   "requests": 1
+ },
+ "user": {
+  "date": "2026-12-13",
+  "tokens": 99269,
+  "requests": 23
  }
 }

@@ -13,6 +13,7 @@ MiniCode server.
 """
 import argparse
 import datetime
+import gzip
 import hmac
 import json
 import os
@@ -21,6 +22,7 @@ import re
 import socket
 import threading
 import time
+import zlib
 from collections import deque
 from pathlib import Path
 from typing import Optional
@@ -41,11 +43,13 @@ MEM_DIR = BASE / "memory"
 # --------------------------------------------------------------------------- #
 TOOLS = {
     "read_file": {
-        "desc": "Read a text file. Returns lines prefixed with line numbers.",
+        "desc": "Read a text file. Returns lines prefixed with line numbers. Also extracts the text of PDF, DOCX, "
+                "XLSX, PPTX, ODT/ODS/ODP, EPUB and RTF documents. mode=hex shows a hex dump of a binary file.",
         "args": {
             "path": ("File path relative to the working directory.", True),
-            "offset": ("First line to read (1-based). Default 1.", False),
-            "limit": ("Max number of lines. Default 2000.", False),
+            "offset": ("First line to read (1-based). Default 1. In hex mode: byte offset.", False),
+            "limit": ("Max number of lines. Default 2000. In hex mode: number of bytes (default 256).", False),
+            "mode": ("text (default) | hex.", False),
         },
     },
     "view_image": {
@@ -160,21 +164,107 @@ TOOLS = {
         "args": {"id": ("Background command id.", True)},
     },
     "web_fetch": {
-        "desc": "Open a web page (a search result, a link from another page, a URL the user gave) and return "
-                "its text. Shows the final URL, the page title and which part of the text you got.",
+        "desc": "Open a web page, PDF, JSON or RSS feed (a search result, a link from another page, a URL the user gave) "
+                "and return its text as Markdown (headings, lists, tables, code, links; menus and ads are removed). "
+                "Shows the final URL, the title and which part of the text you got. Long pages are read in parts.",
         "args": {
             "url": ("http(s) URL.", True),
             "max_chars": ("Max characters to return. Default 6000, max 40000.", False),
             "offset": ("Start position in the page text, to read further when the reply says 'more'. Default 0.", False),
+            "find": ("Return only the passages that contain this text (case-insensitive) instead of the page start: "
+                     "the fast way to look something up on a long page.", False),
             "links": ("true = also list the page's links (text + URL) so you can open the next page.", False),
+            "raw": ("true = return the unprocessed source (HTML/XML) instead of cleaned text.", False),
+            "fresh": ("true = ignore the cache and load the page again.", False),
         },
     },
     "web_search": {
-        "desc": "Search the web (Google-like). Returns numbered results: title, URL, snippet. "
-                "Snippets are only hints: open the best results with web_fetch to read them.",
+        "desc": "Search the web (DuckDuckGo and others). Returns numbered results: title, URL, snippet. "
+                "Snippets are only hints: open the best results with web_fetch, or set read=2 to get their text at once. "
+                "source=news for fresh news, source=wikipedia for encyclopedia articles.",
         "args": {
-            "query": ("Search query.", True),
+            "query": ("Search query. Operators work: \"exact phrase\", site:example.com, -word, filetype:pdf.", True),
             "max_results": ("Default 5, max 10.", False),
+            "source": ("web (default) | news | wikipedia.", False),
+            "time": ("Only results from the last d (day) | w (week) | m (month) | y (year).", False),
+            "region": ("Region/language of results: ru, us, de, uk, fr, wt-wt (worldwide). For wikipedia: language code (ru, en...).", False),
+            "read": ("0-3: also open this many top results and return the beginning of each page. Default 0.", False),
+        },
+    },
+    "download_file": {
+        "desc": "Download a file from a URL to disk (like wget): any type and size, with progress, resume and a size limit. "
+                "Returns the saved path, size and SHA-256. Afterwards use read_file, view_image, view_video, "
+                "listen_audio or archive on it.",
+        "args": {
+            "url": ("http(s) URL of the file.", True),
+            "path": ("Where to save: file path or an existing folder. Default: the file name from the URL in the working directory.", False),
+            "overwrite": ("true = replace an existing file. Default false.", False),
+            "max_mb": ("Size limit in MB. Default 200, max 4000.", False),
+            "resume": ("true = continue an interrupted download (.part file).", False),
+        },
+    },
+    "http_request": {
+        "desc": "Send an HTTP request and see the status, headers and body (like curl): REST APIs, forms, checking a URL, "
+                "reading response headers. For reading ordinary pages use web_fetch.",
+        "args": {
+            "url": ("http(s) URL.", True),
+            "method": ("GET (default) | POST | PUT | PATCH | DELETE | HEAD.", False),
+            "headers": ("One header per line: 'Name: value'.", False),
+            "body": ("Request body (JSON text, form data...). Content-Type is guessed if not given.", False),
+            "max_chars": ("Max characters of the response body. Default 6000, max 40000.", False),
+        },
+    },
+    "file_info": {
+        "desc": "Facts about a file or a folder without reading it all: type, size, dates, permissions, encoding, "
+                "line count, hash; for images the dimensions, for audio/video the duration and codecs, for PDF the page "
+                "count, for archives the contents; for a folder the number of files, total size, extensions and the "
+                "largest files. Use it before opening unknown files.",
+        "args": {
+            "path": ("File or folder path. Default '.'.", False),
+            "hash": ("md5 | sha1 | sha256 | sha512: also compute the checksum of a file.", False),
+            "hidden": ("true = count hidden files and service folders (.git, node_modules...) in a folder.", False),
+        },
+    },
+    "copy_path": {
+        "desc": "Copy a file or a whole folder. Fails if the destination exists unless overwrite is true.",
+        "args": {
+            "source": ("Existing path.", True),
+            "destination": ("New path.", True),
+            "overwrite": ("true = replace the destination.", False),
+        },
+    },
+    "archive": {
+        "desc": "Work with archives (.zip, .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz): list the contents, create one from "
+                "files/folders, or extract it safely.",
+        "args": {
+            "action": ("list | create | extract.", True),
+            "path": ("The archive file (to read, or to create).", True),
+            "source": ("create: file or folder to add. Repeat this argument for several.", False),
+            "destination": ("extract: target folder. Default: a folder named like the archive.", False),
+            "only": ("extract: only entries whose path starts with this prefix.", False),
+        },
+    },
+    "listen_audio": {
+        "desc": "Listen to an audio file or the sound of a video (mp3, wav, m4a, ogg, flac, mp4, mkv...). Returns the speech "
+                "as text with time marks, or lets you hear the sound if your model can. Use start/end for a part of a "
+                "long recording.",
+        "args": {
+            "path": ("Audio or video file path relative to the working directory.", True),
+            "start": ("Start time: seconds, mm:ss or hh:mm:ss. Default 0.", False),
+            "end": ("End time (same format). Default: the end.", False),
+            "language": ("Spoken language code (ru, en, de...). Default: detect automatically.", False),
+        },
+    },
+    "view_video": {
+        "desc": "Look at a video: file info, evenly spaced frames (shown to you if your model can see images) and the "
+                "transcript of the speech. Use start/end to zoom into a part, then more frames.",
+        "args": {
+            "path": ("Video file path relative to the working directory.", True),
+            "frames": ("Number of frames, 1-24. Default 8.", False),
+            "start": ("Start time: seconds, mm:ss or hh:mm:ss. Default 0.", False),
+            "end": ("End time (same format). Default: the end.", False),
+            "speech": ("false = skip the speech transcript. Default true.", False),
+            "language": ("Spoken language code for the transcript. Default: detect.", False),
         },
     },
     "todo_write": {
@@ -233,6 +323,10 @@ AGENTS = {
             "- To find things use glob (by file/folder name) and search (inside files; where=all searches names and contents).\n"
             "- Images: view_image shows you an image file or URL (screenshot, photo, diagram); the picture arrives "
             "in the next message. Describe only what you really see.\n"
+            "- Files: file_info shows type, size, dates, encoding, line count and hash of a file, or what a folder contains; "
+            "use it before opening unknown files. read_file extracts the text of PDF/DOCX/XLSX/PPTX documents by itself.\n"
+            "- Media: listen_audio turns speech in audio/video into text; view_video shows frames of a video and its "
+            "speech. For a long file look at a part first (start/end), then zoom in. Say honestly what you could not hear or see.\n"
             "- Always read a file before editing it. Prefer edit_file / multi_edit for changes, write_file for new files.\n"
             "- After changes, verify them when possible (run the code or tests with run_command).\n"
             "- For tasks with 3+ steps keep a task list with todo_write and update it as you progress.\n"
@@ -243,11 +337,15 @@ AGENTS = {
             "Save durable facts with memory_save (what the user asks you to remember, preferences, project decisions); "
             "use memory_read to look up more; fix wrong notes instead of duplicating them.\n"
             "- Web: for anything current or unknown to you (news, versions, docs, prices, error messages) call "
-            "web_search with a short specific query (English often works better; add the year or a site name), then "
-            "open the 1-3 most relevant results with web_fetch and read the page itself, not just the snippet. "
-            "Use links=true to follow a link to a better page and offset to continue a long page. Check important "
-            "facts on a second source, and name the URLs you relied on. If nothing useful is found, say so; "
-            "never invent URLs or facts: fetch only URLs from search results, from the user, or from page links.\n"
+            "web_search with a short specific query (English often works better; operators: site:, phrase in quotes, -word; "
+            "time=w for recent results; source=news or source=wikipedia when it fits), then open the 1-3 most relevant "
+            "results with web_fetch and read the page itself, not just the snippet (read=2 in web_search does both at once). "
+            "Use find=... in web_fetch to jump to the part of a long page you need, links=true to follow a link, offset "
+            "to continue a long page. Check important facts on a second source, and name the URLs you relied on. If nothing "
+            "useful is found, say so; never invent URLs or facts: fetch only URLs from search results, from the user, or "
+            "from page links.\n"
+            "- Download: download_file saves any file from a URL to disk (like wget); http_request sends an API request "
+            "(like curl). Check the size and type first with http_request method=HEAD when unsure.\n"
             "- If web_search fails, web_fetch a known source directly (documentation site, Wikipedia, "
             "https://wttr.in/<city>?format=3 for weather with an English city name).\n"
             "- Never put more than ~80 lines into one tool call: write long files in parts "
@@ -278,7 +376,8 @@ AGENTS = {
         ),
     },
     "explorer": {
-        "tools": ["read_file", "view_image", "list_dir", "glob", "search", "web_fetch", "web_search"],
+        "tools": ["read_file", "view_image", "view_video", "listen_audio", "file_info", "list_dir", "glob", "search",
+                  "web_fetch", "web_search"],
         "prompt": (
             "You are the Explorer helper agent. You receive one question about the code base (or the web). "
             "Investigate with the read-only tools and answer concisely with file paths and line numbers. "
@@ -347,6 +446,8 @@ def truthy_cfg(v):
 
 class TransformersBackend:
     vision = False  # изображения через transformers здесь не поддерживаются
+    audio = False
+    capabilities = []
     image_tokens = 0
 
     def __init__(self, cfg):
@@ -407,7 +508,9 @@ class CountMixin:
     cpt = 2.5  # символов на токен (консервативно)
     ctx = 8192
     image_tokens = 1100
+    audio_tps = 25.0  # токенов на секунду звука (Gemma 3n: 25)
     vision = False
+    audio = False
 
     @staticmethod
     def _chars(messages):
@@ -417,16 +520,23 @@ class CountMixin:
     def _imgs(messages):
         return sum(len(m.get("images") or ()) for m in messages)
 
+    def _aud_tokens(self, m):
+        # WAV 16 кГц моно 16 бит = 32000 байт/с; в base64 на 4/3 больше
+        return int(sum(len(a) * 0.75 / 32000 for a in (m.get("audios") or ())) * self.audio_tps)
+
+    def _extra(self, messages):
+        return self._imgs(messages) * self.image_tokens + sum(self._aud_tokens(m) for m in messages)
+
     def count(self, messages):
-        return int(self._chars(messages) / self.cpt) + self._imgs(messages) * self.image_tokens + 1
+        return int(self._chars(messages) / self.cpt) + self._extra(messages) + 1
 
     def count_one(self, m):
-        return int((len(m["content"]) + 8) / self.cpt) + len(m.get("images") or ()) * self.image_tokens
+        return int((len(m["content"]) + 8) / self.cpt) + len(m.get("images") or ()) * self.image_tokens + self._aud_tokens(m)
 
     def calibrate(self, messages, prompt_tokens):
         # если промпт упёрся в потолок контекста, бэкенд мог его обрезать - такому числу верить нельзя;
         # если он сильно меньше оценки - скорее всего часть промпта взята из кэша (посчитаны только новые токены)
-        text_tokens = prompt_tokens - self._imgs(messages) * self.image_tokens
+        text_tokens = prompt_tokens - self._extra(messages)
         if text_tokens < 200 or prompt_tokens >= self.ctx * 0.93:
             return
         if prompt_tokens < 0.55 * self.count(messages):
@@ -473,8 +583,17 @@ class OllamaBackend(CountMixin):
         self.keep_alive = cfg.get("ollama_keep_alive")
         self.options = dict(cfg.get("ollama_options") or {})  # например {"num_batch": 512}
         self.image_tokens = int(cfg.get("image_tokens", 1100))
+        self.audio_tps = float(cfg.get("audio_tokens_per_s", 25))
         print(f"[model] using Ollama {self.url} model={self.name} num_ctx={self.ctx} think={self.think}")
         show = self._show()
+        self.capabilities = list(show.get("capabilities") or [])
+        if self.capabilities:
+            print(f"[model] возможности модели по данным Ollama: {', '.join(self.capabilities)}")
+        # Родной API Ollama принимает картинки, но не звук: аудио и видео идут через распознавание речи на клиенте
+        self.audio = False
+        if "audio" in self.capabilities or truthy_cfg(cfg.get("audio", False)):
+            print("[model] у модели есть слух, но API Ollama не принимает звук: речь распознаётся на клиенте "
+                  "(faster-whisper). Для настоящего аудио-входа используйте backend=openai (llama.cpp / vLLM) и audio=true.")
         want = cfg.get("vision", "auto")
         if str(want).lower() == "auto":
             self.vision = "vision" in (show.get("capabilities") or [])
@@ -573,16 +692,20 @@ class OpenAIBackend(CountMixin):
         self.extra = cfg.get("openai_extra") or {}  # например {"reasoning_effort": "none"}
         self.image_tokens = int(cfg.get("image_tokens", 1100))
         self.vision = truthy_cfg(cfg.get("vision", False))  # здесь автоопределения нет: включите вручную
-        print(f"[model] using OpenAI-compatible backend {self.url} model={self.name} vision={self.vision}")
+        self.audio = truthy_cfg(cfg.get("audio", False))    # модель принимает звук (input_audio): включите вручную
+        self.audio_tps = float(cfg.get("audio_tokens_per_s", 25))
+        self.capabilities = [c for c, on in (("vision", self.vision), ("audio", self.audio)) if on]
+        print(f"[model] using OpenAI-compatible backend {self.url} model={self.name} vision={self.vision} audio={self.audio}")
 
     @staticmethod
     def _wire(messages):
         out = []
         for m in messages:
-            imgs = m.get("images")
-            if imgs:
+            imgs, auds = m.get("images"), m.get("audios")
+            if imgs or auds:
                 parts = [{"type": "text", "text": m["content"]}] + [
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}} for b in imgs]
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}} for b in (imgs or ())] + [
+                    {"type": "input_audio", "input_audio": {"data": b, "format": "wav"}} for b in (auds or ())]
                 out.append({"role": m["role"], "content": parts})
             else:
                 out.append({"role": m["role"], "content": m["content"]})
@@ -818,6 +941,10 @@ class Usage:
 # --------------------------------------------------------------------------- #
 # Промпты и разбор ответа
 # --------------------------------------------------------------------------- #
+def st_auto_new(settings):
+    return settings.get("auto_new_tools", True) is not False
+
+
 def effective_tools(agent, settings):
     allowed = set(settings["allowed_tools"])
     if "write_file" in allowed:
@@ -829,6 +956,18 @@ def effective_tools(agent, settings):
         allowed.add("view_image")
     else:
         allowed.discard("view_image")
+    # новые инструменты получают и старые clients.json: они вытекают из уже выданных прав.
+    # Отключить конкретные: "deny_tools": [...] в settings клиента.
+    if st_auto_new(settings):
+        if "read_file" in allowed:
+            allowed |= {"file_info", "listen_audio", "view_video"}
+        if "write_file" in allowed:
+            allowed |= {"copy_path", "archive"}
+        if "web_fetch" in allowed:
+            allowed.add("http_request")
+            if "write_file" in allowed:
+                allowed.add("download_file")
+    allowed -= set(settings.get("deny_tools") or ())
     tools = [t for t in AGENTS[agent]["tools"] if t in allowed]
     if "spawn_agent" in tools and (agent != "main" or not settings["allow_subagents"]):
         tools.remove("spawn_agent")
@@ -846,6 +985,12 @@ def build_system_prompt(agent, tools, env, memory=""):
     head = AGENTS[agent]["prompt"]
     if "view_image" not in tools:
         head = "\n".join(l for l in head.split("\n") if not l.startswith("- Images:"))
+    if "file_info" not in tools:
+        head = "\n".join(l for l in head.split("\n") if not l.startswith("- Files:"))
+    if "listen_audio" not in tools and "view_video" not in tools:
+        head = "\n".join(l for l in head.split("\n") if not l.startswith("- Media:"))
+    if "download_file" not in tools and "http_request" not in tools:
+        head = "\n".join(l for l in head.split("\n") if not l.startswith("- Download:"))
     if "web_search" not in tools and "web_fetch" not in tools:
         head = "\n".join(l for l in head.split("\n") if not l.startswith(("- Web:", "- If web_search fails")))
     if "memory_save" not in tools:  # память отключена - не тратим токены на упоминания о ней
@@ -928,23 +1073,30 @@ def parse_output(text, tools, truncated=False):
     return raw, visible, [{"name": name, "arguments": args}], None
 
 
-def to_model_messages(system, messages, vision=False, max_images=4):
+def to_model_messages(system, messages, vision=False, max_images=4, audio=False, max_audios=2):
     """tool-результаты -> user-сообщения, склейка подряд идущих одинаковых ролей.
-    Картинки (поле images) остаются только у последних max_images сообщений, а без vision снимаются все:
-    каждая картинка стоит сотни-тысячи токенов контекста."""
+    Картинки (поле images) и звук (поле audios) остаются только у последних max_images / max_audios сообщений,
+    а без vision / audio снимаются все: каждое вложение стоит сотни-тысячи токенов контекста."""
     out = [{"role": "system", "content": system}]
-    total = sum(len(m.get("images") or ()) for m in messages)
-    skip = max(0, total - max_images) if vision else total
+    skip = {}
+    for field, ok, keep in (("images", vision, max_images), ("audios", audio, max_audios)):
+        total = sum(len(m.get(field) or ()) for m in messages)
+        skip[field] = max(0, total - keep) if ok else total
+    why = {"images": ("image(s)", "the model cannot see images"), "audios": ("audio clip(s)", "the model cannot hear audio directly")}
     for m in messages:
         role, content = m["role"], str(m["content"])
-        imgs = list(m.get("images") or ())
-        if imgs:
-            drop = min(skip, len(imgs))
-            skip -= drop
-            imgs = imgs[drop:]
-            if drop:
-                content += f"\n[{drop} image(s) not shown: " + ("the model cannot see images]" if not vision
-                                                                  else "removed from context to save space]")
+        att = {}
+        for field, ok in (("images", vision), ("audios", audio)):
+            items = list(m.get(field) or ())
+            if items:
+                drop = min(skip[field], len(items))
+                skip[field] -= drop
+                items = items[drop:]
+                if drop:
+                    label, reason = why[field]
+                    content += f"\n[{drop} {label} not shown: " + (reason + "]" if not ok else "removed from context to save space]")
+                if items:
+                    att[field] = items
         if role == "tool":
             role = "user"
             content = f'<tool_result name="{m.get("name", "tool")}">\n{content}\n</tool_result>'
@@ -952,12 +1104,10 @@ def to_model_messages(system, messages, vision=False, max_images=4):
             continue
         if len(out) > 1 and out[-1]["role"] == role:
             out[-1]["content"] += "\n\n" + content
-            if imgs:
-                out[-1].setdefault("images", []).extend(imgs)
+            for f, items in att.items():
+                out[-1].setdefault(f, []).extend(items)
         else:
-            msg = {"role": role, "content": content}
-            if imgs:
-                msg["images"] = imgs
+            msg = {"role": role, "content": content, **att}
             out.append(msg)
     if len(out) == 1 or out[1]["role"] != "user":
         out.insert(1, {"role": "user", "content": "(start)"})
@@ -1004,7 +1154,52 @@ class MemReq(BaseModel):
     by: str = "user"
 
 
+class GzipRequestMiddleware:
+    """Принимает запросы со сжатым телом (Content-Encoding: gzip). История в сотни тысяч токенов - это сотни КБ JSON
+    в каждом запросе агента; сжатие уменьшает их в 4-8 раз. Клиент без сжатия работает как раньше."""
+    LIMIT = 512 * 1024 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or dict(scope["headers"]).get(b"content-encoding", b"").lower() != b"gzip":
+            return await self.app(scope, receive, send)
+        body = b""
+        while True:
+            msg = await receive()
+            if msg["type"] != "http.request":
+                return
+            body += msg.get("body", b"")
+            if not msg.get("more_body"):
+                break
+        try:
+            d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            data = d.decompress(body, self.LIMIT)
+            if d.unconsumed_tail:
+                raise ValueError("too large")
+        except Exception:
+            err = b'{"detail":"Bad gzip request body"}'
+            await send({"type": "http.response.start", "status": 400,
+                        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(err)).encode())]})
+            await send({"type": "http.response.body", "body": err})
+            return
+        headers = [(k, v) for k, v in scope["headers"] if k not in (b"content-encoding", b"content-length")]
+        headers.append((b"content-length", str(len(data)).encode()))
+        sent = False
+
+        async def new_receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": data, "more_body": False}
+            return await receive()  # дальше - обычные события (в том числе отключение клиента)
+
+        await self.app(dict(scope, headers=headers), new_receive, send)
+
+
 app = FastAPI(title="MiniCode server")
+app.add_middleware(GzipRequestMiddleware)
 CFG: dict = {}
 backend = None
 clients: Clients
@@ -1062,7 +1257,12 @@ def info(authorization: str = Header(None)):
     return {"client": c["name"], "model": backend.name, "limits": lim, "settings": st,
             "memory": bool(st.get("memory", True)), "context_limit": CFG.get("max_context_tokens", 8192),
             "vision": bool(getattr(backend, "vision", False)), "max_images": int(CFG.get("max_images", 4)),
-            "streaming": True,
+            "audio": bool(getattr(backend, "audio", False)), "max_audios": int(CFG.get("max_audios", 2)),
+            "max_audio_seconds": int(CFG.get("max_audio_seconds", 120)),
+            "model_capabilities": list(getattr(backend, "capabilities", []) or []),
+            "image_tokens": int(getattr(backend, "image_tokens", 1100) or 1100),
+            "whisper_model": CFG.get("whisper_model", "small"),
+            "gzip_requests": True, "streaming": True,
             "status": status,
             "usage_today": {"tokens": status["tokens_today"], "requests": status["requests_today"]},
             "agents": {a: effective_tools(a, st) for a in AGENTS},
@@ -1086,8 +1286,9 @@ def chat_events(req, c, lim, st):
         tools = effective_tools(req.agent, st)
         mem_text = memory.render(name) if req.agent == "main" and st.get("memory", True) else ""
         vision = bool(getattr(backend, "vision", False))
+        audio = bool(getattr(backend, "audio", False))
         msgs = to_model_messages(build_system_prompt(req.agent, tools, req.env, mem_text), req.messages,
-                                 vision, int(CFG.get("max_images", 4)))
+                                 vision, int(CFG.get("max_images", 4)), audio, int(CFG.get("max_audios", 2)))
         ctx = int(CFG.get("max_context_tokens", 8192))
         max_new = min(req.max_new_tokens or CFG.get("default_max_new_tokens", 1024), lim["max_new_tokens"])
         budget = ctx - max_new - int(ctx * 0.03)  # 3% запаса на погрешность оценки токенов

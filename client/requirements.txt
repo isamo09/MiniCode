@@ -1,5 +1,12 @@
 requests
 rich
 prompt_toolkit
-
 pillow
+
+# необязательное (клиент работает и без этого, /doctor покажет, чего не хватает):
+# ddgs                # надёжный поиск DuckDuckGo
+# trafilatura         # точное извлечение текста статей
+# pypdf               # чтение PDF
+# faster-whisper      # распознавание речи (аудио/видео)
+# imageio-ffmpeg      # ffmpeg внутри пакета, если ffmpeg не установлен в системе
+# pyperclip           # текст из буфера обмена (иначе системные команды)
